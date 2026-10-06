@@ -14,6 +14,10 @@ add_executable(mini_llama
     main.cpp
     src/model.cpp
     src/ops.cpp
+    src/loader.cpp
+    src/tokenizer.cpp
+    include/loader.h
+    include/tokenizer.h
 )
 
 # 5. 告诉编译器：头文件去哪找！

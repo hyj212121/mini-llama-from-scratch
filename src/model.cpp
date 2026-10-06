@@ -138,3 +138,49 @@ void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w, 
     swiglu(x_norm, w.w_gate, w.w_up, w.w_down, ffn_out);
     add(x, ffn_out);  // 原地相加残差：x = x + ffn_out
 }
+
+/**
+ * @brief 执行整个 LLaMA 模型的单步前向传播（生成下一个词的得分 logits）
+ * 
+ * @param model    已加载权重与配置的完整模型结构体
+ * @param token_id 当前输入的词 ID（0 ~ vocab_size - 1）
+ * @param pos      当前词在整段序列中的绝对时间步位置（0 ~ max_seq_len - 1）
+ * @param logits   输出张量，存储对词表中所有候选词的预测打分，尺寸为 [1, vocab_size]
+ */
+void forward(LLaMAModel& model, int token_id, size_t pos, Tensor& logits) {
+    // -------------------------------------------------------------
+    // 1. 查表获取当前输入词的词向量 (Embedding Lookup)
+    //    从 [vocab_size, dim] 的词表中提取第 token_id 行，初始化隐状态 x [1, dim]
+    // -------------------------------------------------------------
+    Tensor x(1, model.config.dim);
+    for (int i = 0; i < model.config.dim; i++) {
+        x(0, i) = model.token_embedding_table(token_id, i);
+    }
+
+    // -------------------------------------------------------------
+    // 2. 逐层穿越多层 Transformer 块 (Multi-Layer Transformer Backbone)
+    //    每个块内部包含：RMSNorm -> 自注意力与 KV-Cache -> 残差连接 -> RMSNorm -> SwiGLU -> 残差连接
+    // -------------------------------------------------------------
+    for (int i = 0; i < model.config.n_layers; i++) {
+        transformer_block(x, pos, model.layers[i], model.caches[i], model.config.n_heads);
+    }
+
+    // -------------------------------------------------------------
+    // 3. 最终层归一化 (Final RMSNorm)
+    //    对经历了所有层深层特征融合后的隐状态进行最终标准化
+    // -------------------------------------------------------------
+    rmsnorm(x, model.final_norm_w, x);
+
+    // -------------------------------------------------------------
+    // 4. 分类器打分投影 (LM Head / Classifier via Dot Product)
+    //    利用权重共享（Weight Tying），将最终特征向量 x [1, dim]
+    //    与词表中每一个候选词向量进行内积点乘，生成对下一个词的预测分数值 [1, vocab_size]
+    // -------------------------------------------------------------
+    for (int i = 0; i < model.config.vocab_size; i++) {
+        float score = 0.0f;
+        for (int j = 0; j < model.config.dim; j++) {
+            score += x(0, j) * model.token_embedding_table(i, j);
+        }
+        logits(0, i) = score;
+    }
+}
