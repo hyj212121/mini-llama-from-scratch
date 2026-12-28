@@ -1,4 +1,5 @@
 #include "ops.h"
+#include "ops_detail.h"
 
 #include <algorithm>
 #include <cmath>
@@ -158,6 +159,83 @@ void softmax(Tensor& x) {
     }
 }
 
+namespace {
+
+// The callers validate all shapes, ranges and aliases. Access one contiguous
+// column slice per row, without materializing a copy of a cached head history.
+// Both the regular and cached paths use the same increasing-order reductions.
+void attention_compute(const Tensor& q, const Tensor& k, const Tensor& v,
+                       Tensor& output, std::size_t key_column,
+                       std::size_t value_column, std::size_t query_offset,
+                       std::vector<double>& scores, std::vector<double>& weighted) {
+    const std::size_t max_visible = query_offset + q.rows;
+    const std::size_t value_width = output.cols;
+
+    // Only the prefix used by at least one query matters. A cached head must
+    // neither test nor read other heads or unused future cache rows.
+    if (value_column == 0 && value_width == v.cols) {
+        for (std::size_t p = 0; p < max_visible * v.cols; ++p) {
+            if (!std::isfinite(v.data[p])) {
+                throw std::domain_error("attention: nonfinite visible value");
+            }
+        }
+    } else {
+        for (std::size_t row = 0; row < max_visible; ++row) {
+            const float* v_row = v.data.data() + row * v.cols + value_column;
+            for (std::size_t col = 0; col < value_width; ++col) {
+                if (!std::isfinite(v_row[col])) {
+                    throw std::domain_error("attention: nonfinite visible value");
+                }
+            }
+        }
+    }
+    scores.resize(max_visible);
+    weighted.resize(value_width);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(q.cols));
+
+    for (std::size_t i = 0; i < q.rows; ++i) {
+        const std::size_t visible = query_offset + i + 1;
+        const float* q_row = q.data.data() + i * q.cols;
+        double maximum = -std::numeric_limits<double>::infinity();
+
+        for (std::size_t j = 0; j < visible; ++j) {
+            const float* k_row = k.data.data() + j * k.cols + key_column;
+            double dot = 0.0;
+            for (std::size_t h = 0; h < q.cols; ++h) {
+                dot += static_cast<double>(q_row[h]) * k_row[h];
+            }
+            const double score = dot * scale;
+            if (!std::isfinite(score)) {
+                throw std::domain_error("attention: nonfinite visible score");
+            }
+            scores[j] = score;
+            maximum = std::max(maximum, score);
+        }
+
+        double sum = 0.0;
+        std::fill(weighted.begin(), weighted.end(), 0.0);
+        for (std::size_t j = 0; j < visible; ++j) {
+            const double weight = std::exp(scores[j] - maximum);
+            sum += weight;
+            // A zero probability need not touch the value row.
+            if (weight == 0.0) {
+                continue;
+            }
+            const float* v_row = v.data.data() + j * v.cols + value_column;
+            for (std::size_t col = 0; col < value_width; ++col) {
+                weighted[col] += weight * v_row[col];
+            }
+        }
+        const double inv_sum = 1.0 / sum;
+        float* out_row = output.data.data() + i * output.cols;
+        for (std::size_t col = 0; col < value_width; ++col) {
+            out_row[col] = static_cast<float>(weighted[col] * inv_sum);
+        }
+    }
+}
+
+} // namespace
+
 void attention(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& output) {
     // Historical single-query calls attend to the entire cached prefix.
     // For chunked prefill callers should use the explicit-offset overload.
@@ -195,56 +273,37 @@ void attention(const Tensor& q, const Tensor& k, const Tensor& v,
         return;
     }
 
-    // Only this prefix can be attended to by any query in the chunk.
-    const std::size_t max_visible = query_offset + q.rows;
-    for (std::size_t p = 0; p < max_visible * v.cols; ++p) {
-        if (!std::isfinite(v.data[p])) {
-            throw std::domain_error("attention: nonfinite visible value");
-        }
+    std::vector<double> scores, weighted;
+    attention_compute(q, k, v, output, 0, 0, query_offset, scores, weighted);
+}
+
+void mini_llama_detail::attention_cached_head(
+    const Tensor& q, const Tensor& key_cache, const Tensor& value_cache,
+    Tensor& output, std::size_t kv_offset, std::size_t total_len,
+    std::size_t query_offset, std::vector<double>& scores,
+    std::vector<double>& weighted) {
+    q.validate();
+    key_cache.validate();
+    value_cache.validate();
+    output.validate();
+    require(key_cache.rows == value_cache.rows &&
+                key_cache.cols == value_cache.cols &&
+                output.rows == q.rows && output.cols == q.cols,
+            "cached attention: incompatible input/output shapes");
+    require(kv_offset <= key_cache.cols && q.cols <= key_cache.cols - kv_offset,
+            "cached attention: head slice exceeds cache width");
+    require(total_len <= key_cache.rows && query_offset <= total_len &&
+                q.rows <= total_len - query_offset,
+            "cached attention: query range exceeds available cache prefix");
+    require(&output != &q && &output != &key_cache && &output != &value_cache &&
+                &scores != &weighted,
+            "cached attention: overlapping output or scratch vectors");
+    if (q.rows == 0) {
+        return;
     }
-    std::vector<double> scores(max_visible);
-    std::vector<double> weighted(v.cols);
-    const double scale = 1.0 / std::sqrt(static_cast<double>(q.cols));
-
-    for (std::size_t i = 0; i < q.rows; ++i) {
-        const std::size_t visible = query_offset + i + 1;
-        const float* q_row = q.data.data() + i * q.cols;
-        double maximum = -std::numeric_limits<double>::infinity();
-
-        for (std::size_t j = 0; j < visible; ++j) {
-            const float* k_row = k.data.data() + j * k.cols;
-            double dot = 0.0;
-            for (std::size_t h = 0; h < q.cols; ++h) {
-                dot += static_cast<double>(q_row[h]) * k_row[h];
-            }
-            const double score = dot * scale;
-            if (!std::isfinite(score)) {
-                throw std::domain_error("attention: nonfinite visible score");
-            }
-            scores[j] = score;
-            maximum = std::max(maximum, score);
-        }
-
-        double sum = 0.0;
-        std::fill(weighted.begin(), weighted.end(), 0.0);
-        for (std::size_t j = 0; j < visible; ++j) {
-            const double weight = std::exp(scores[j] - maximum);
-            sum += weight;
-            // A zero probability need not touch the value row.
-            if (weight == 0.0) {
-                continue;
-            }
-            const float* v_row = v.data.data() + j * v.cols;
-            for (std::size_t col = 0; col < v.cols; ++col) {
-                weighted[col] += weight * v_row[col];
-            }
-        }
-        const double inv_sum = 1.0 / sum;
-        float* out_row = output.data.data() + i * output.cols;
-        for (std::size_t col = 0; col < v.cols; ++col) {
-            out_row[col] = static_cast<float>(weighted[col] * inv_sum);
-        }
-    }
+    require(q.cols != 0, "cached attention: nonempty queries require positive head width");
+    attention_compute(q, key_cache, value_cache, output, kv_offset, kv_offset,
+                      query_offset, scores, weighted);
 }
 
 /**

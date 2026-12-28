@@ -1,6 +1,6 @@
 # mini-llama-from-scratch
 
-A lightweight C++20 CPU inference engine for legacy LLaMA-style FP32 checkpoints. It implements decoder-only Transformer inference, grouped-query attention, KV caching and binary BPE tokenization without a third-party inference runtime. Its focus is readable, testable systems code, not broad model compatibility.
+A lightweight, portable C++20 CPU inference engine with a standalone CLI and an embeddable static library for legacy LLaMA-style FP32 checkpoints. It implements decoder-only Transformer inference, grouped-query attention, KV caching and binary BPE tokenization without a third-party inference runtime.
 
 ## Build
 
@@ -19,17 +19,19 @@ From the project root:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build --parallel 2
-ctest --test-dir build --output-on-failure --no-tests=error
+cmake --build build --config Release --parallel 2
+ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-The commands above use a single-configuration generator, as commonly used on Linux. With a multi-configuration generator, specify `--config Release` when building and `-C Release` when running CTest, and use the generated executable's actual path. Local Release validation on Linux x86_64 with GCC 14.2.0, CMake 3.31.10 and Python 3.12.16 passed all six CTest targets (operators, inference, checkpoint/tokenizer, CLI help, version and generation smoke). The installed CLI smoke test and an installed-library `find_package(mini_llama CONFIG REQUIRED)` consumer also passed. The Debug AddressSanitizer/UndefinedBehaviorSanitizer suite passed all six with leak detection disabled because the local sandbox prevents LeakSanitizer operation; leak checking is not verified. Windows execution and public CI results have not yet been verified; the included CI workflow is configured for Debug and Release builds on Linux.
+The commands above use a single-configuration generator, as commonly used on Linux and macOS. Local Linux x86-64 validation of this revision (GCC 14.2.0, CMake 3.31.10, Python 3.12.16) passed **7/7 Release CTest targets**, the installed CLI regression, an independent installed-library CMake consumer, and smoke runs of all four benchmark executables. Debug AddressSanitizer/UndefinedBehaviorSanitizer tests also passed 7/7 with leak detection disabled due to the sandbox's LeakSanitizer restriction; leak checking is not verified.
+
+The previous published revision `0c49b7f` passed [Linux x86-64 Debug/Release CI](https://github.com/zianyan233/mini-llama-from-scratch/actions/runs/52286277598). The expanded workflow is configured for Linux, macOS and Windows on x86-64 and ARM64; actual results on each platform are required before claiming support. See [building and embedding](docs/portability.md) for native compiler requirements, Windows multi-configuration generator instructions and the installed CMake consumer test.
 
 To install the CLI and static library to a local prefix:
 
 ```sh
 prefix="$(mktemp -d)"
-cmake --install build --prefix "$prefix"
+cmake --install build --config Release --prefix "$prefix"
 "$prefix/bin/mini_llama" --version
 ```
 
@@ -67,7 +69,7 @@ python3 tests/test_cli_smoke.py --exe "$(pwd)/build/mini_llama"
 
 - IEEE-754 float32 CPU inference using the C++ standard library, with no third-party inference runtime.
 - Legacy llama2.c-style v0 checkpoint loading, including standard multi-head and grouped-query attention, tied and untied output weights, and the matching legacy binary BPE tokenizer.
-- Portable blocked matrix multiplication, tiled transpose, RMSNorm, interleaved RoPE, SiLU/SwiGLU, and absolute-position causal attention. The attention implementation retains one row of scores rather than a full query-by-key score matrix. These are implementation details, not a claim of measured end-to-end speed.
+- Portable blocked matrix multiplication with a row-major single-query path, tiled transpose, RMSNorm, interleaved RoPE, SiLU/SwiGLU, and absolute-position causal attention. The Transformer attends directly to strided KV cache slices and reuses attention score/value scratch buffers across heads, without materializing copied cache histories. These C++ paths do not require a particular ISA extension; performance depends on the compiler, CPU and workload.
 - Autoregressive generation with a KV cache, greedy decoding and optional seeded temperature sampling.
 
 Only the specific legacy FP32 layouts described in [Checkpoint and tokenizer formats](docs/checkpoint-format.md) are supported. There is no GGUF, safetensors, modern quantized checkpoint, LoRA, GPU, model-training or general SentencePiece/chat-template support. The bundled tests use tiny synthetic data; they do not establish compatibility with every external pretrained model.
@@ -101,7 +103,11 @@ The CLI reports prefill/generated token counts, stop reason, prefill time, gener
 
 ## Performance
 
-The implementation favors contiguous row access and portable blocking rather than hard-coded ISA tuning. On one pinned logical CPU of an AMD EPYC 9V74 Linux x86_64 cloud VM, the upgraded operators were compared with the original implementation at `6fd0443e`, using identical GCC 14.2.0 `-std=c++20 -O3 -DNDEBUG -fPIC` flags. Representative measured median times (ms; two trials, nine timed samples each):
+The second optimization pass focuses on reducing allocation traffic in KV-cache attention. Across four synthetic in-memory decode profiles on the same pinned CPU, allocation calls decreased by 34.04–43.64% and total requested allocation bytes by 49.85–80.93%. Those counts are **not peak RSS**. The tiny GQA decode case took about 40.3% more elapsed time, while measured moderate decode cases had lower aggregated medians. End-to-end synthetic CLI timing was also mixed: long GQA greedy generation was 147.252 → 78.751 ms, while seeded generation was 84.800 → 109.569 ms for the same token count. All 60 CLI trials produced identical output bytes within each profile/mode; observed RSS did not decrease. See [the second-pass measurements, all cases, original reports and reproduction commands](docs/performance-phase2.md). Timing variability on the shared host prevents a universal speedup claim.
+
+### Historical first optimization pass
+
+The implementation favors contiguous row access and portable blocking rather than hard-coded ISA tuning. The first published optimization pass (`0c49b7f`) was compared with the original implementation at `6fd0443e` on one pinned logical CPU of an AMD EPYC 9V74 Linux x86_64 cloud VM, using identical GCC 14.2.0 `-std=c++20 -O3 -DNDEBUG -fPIC` flags. Representative historical measured median times (ms; two trials, nine timed samples each):
 
 | Operator / shape | Original ms | Upgraded ms | Speed ratio |
 |---|---:|---:|---:|

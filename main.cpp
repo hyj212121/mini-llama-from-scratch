@@ -9,8 +9,10 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -92,10 +94,17 @@ int parse_id(std::string_view value, std::string_view option) {
 }
 
 double parse_temperature(std::string_view value) {
+    // Some C++20 standard-library implementations lack floating-point
+    // from_chars. A classic-locale stream keeps decimal parsing portable and
+    // independent of the user's locale, outside the inference hot path.
+    if (value.empty() || value.front() == '+') {
+        throw std::invalid_argument("--temperature requires a finite nonnegative number");
+    }
+    std::istringstream parser{std::string(value)};
+    parser.imbue(std::locale::classic());
     double result = 0.0;
-    const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
-                                        result, std::chars_format::general);
-    if (value.empty() || parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()
+    parser >> std::noskipws >> result;
+    if (!parser || parser.peek() != std::char_traits<char>::eof()
         || !std::isfinite(result) || result < 0.0) {
         throw std::invalid_argument("--temperature requires a finite nonnegative number");
     }

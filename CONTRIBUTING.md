@@ -10,7 +10,7 @@ mini-llama-from-scratch aims to be a small, understandable CPU inference engine.
 - For performance changes, retain correctness tests and report compiler, flags, CPU, settings, workload, baseline and measured result. Do not claim a speedup without a repeatable measurement.
 - Explain the concrete problem and keep each change focused. Review and test AI-assisted contributions just as other contributions.
 
-Build and test from the code checkout using the [README](README.md). The development workflow treats a failed, skipped or interrupted test as not passing.
+Build and test from the code checkout using the [README](README.md) and [portability and embedding guide](docs/portability.md). Changes to optimized kernels should retain portable scalar behavior, correct native architecture builds and the installed CMake consumer. The development workflow treats a failed, skipped or interrupted test as not passing. A configured CI job does not establish platform support until it runs successfully on the exact revision.
 
 To exercise the sanitizers on a supported GCC or Clang toolchain:
 
@@ -21,7 +21,7 @@ cmake --build build-sanitizers --parallel 2
 ctest --test-dir build-sanitizers --output-on-failure --no-tests=error
 ```
 
-The local development sandbox caused LeakSanitizer to fail even for `--help` and `--version` (its ptrace-based inspection was unavailable). The same six-test instrumented run passed with only leak detection disabled; that result verifies AddressSanitizer/UndefinedBehaviorSanitizer execution in that environment, not leak checking. In an ordinary supported environment, keep leak detection enabled and treat any sanitizer failure as a failed test.
+The local development sandbox previously caused LeakSanitizer to fail even for `--help` and `--version` (its ptrace-based inspection was unavailable). This revision's seven-test instrumented run passed with only leak detection disabled; that result verifies AddressSanitizer/UndefinedBehaviorSanitizer execution in that environment, not leak checking. In an ordinary supported environment, keep leak detection enabled and treat any sanitizer failure as a failed test.
 
 Run the optional operator microbenchmark using the README's command. Keep performance measurements separate from functional test results.
 

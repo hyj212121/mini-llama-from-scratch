@@ -2,6 +2,9 @@
 // Uses only tiny deterministic synthetic tensors, not any real model.
 #include "model.h"
 #include "ops.h"
+#ifndef MINI_LLAMA_QA_BASELINE
+#include "../src/ops_detail.h" // Regression of the private strided cache kernel.
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -183,6 +186,113 @@ template<class F> void rejects(F&& f,const std::string& name) {
     try {f();} catch(const std::exception&) {caught=true;}
     require(caught,name+" must reject at runtime, not rely on assert");
 }
+void verify_poisoned_cache_suffix(std::size_t kv_heads) {
+    // NaN/Inf outside the contiguous valid prefix must not enter attention,
+    // even with resumed chunks or when a new sequence overwrites old cache rows.
+    KVCache cache(S, kv_heads * HD);
+    auto w = weights(kv_heads);
+    const float poison_k = std::numeric_limits<float>::quiet_NaN();
+    const float poison_v = std::numeric_limits<float>::infinity();
+    auto poison = [&](std::size_t start) {
+        for (std::size_t p = start; p < S; ++p) {
+            for (std::size_t j = 0; j < kv_heads * HD; ++j) {
+                cache.key_cache(p, j) = poison_k;
+                cache.value_cache(p, j) = poison_v;
+            }
+        }
+    };
+    poison(0);
+    for (int sequence = 0; sequence < 2; ++sequence) {
+        Tensor inp = filled(S, D, 37 + sequence, 0.7f);
+        const auto ref = reference(inp, w, kv_heads);
+        const std::vector<std::size_t> parts = sequence == 0
+            ? std::vector<std::size_t>{2, 1, 3, 2} : std::vector<std::size_t>{1, 3, 4};
+        std::size_t pos = 0;
+        for (std::size_t n : parts) {
+            auto x = slice(inp, pos, n);
+            block(x, pos, w, cache, kv_heads);
+            for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t j = 0; j < D; ++j)
+                    near(x(i, j), ref.out[pos + i][j], "poisoned cache: causal chunk output");
+            pos += n;
+            verify_cache(cache, ref, pos, kv_heads);
+            if (sequence == 0) {
+                for (std::size_t t = pos; t < S; ++t)
+                    for (std::size_t j = 0; j < kv_heads * HD; ++j)
+                        require(std::isnan(cache.key_cache(t, j)) &&
+                                std::isinf(cache.value_cache(t, j)), "future poisoned cache row was overwritten");
+            }
+            // On second sequence the untouched suffix holds old finite data
+            // before the first run; poison it afterward to exercise reuse again.
+            poison(pos);
+        }
+        require(cache.valid_tokens == S, "poisoned-cache run must reach exact capacity");
+    }
+}
+
+void verify_strided_attention_head() {
+    // One selected 4-wide head starts partway across a 12-wide cache. Every
+    // unrelated head and every key that all queries must mask contains NaN/Inf.
+    // Include an extra key in total_len deliberately: no query can see it.
+    constexpr std::size_t width = 4, stride = 12, capacity = 6;
+    Tensor k(capacity, stride), v(capacity, stride);
+    std::fill(k.data.begin(), k.data.end(), std::numeric_limits<float>::quiet_NaN());
+    std::fill(v.data.begin(), v.data.end(), std::numeric_limits<float>::infinity());
+    std::vector<double> scores(19, std::numeric_limits<double>::quiet_NaN());
+    std::vector<double> weighted(13, std::numeric_limits<double>::quiet_NaN());
+    auto check = [&](std::size_t kv_offset, std::size_t pos, std::size_t count,
+                     std::size_t total_len, int seed) {
+        std::fill(k.data.begin(), k.data.end(), std::numeric_limits<float>::quiet_NaN());
+        std::fill(v.data.begin(), v.data.end(), std::numeric_limits<float>::infinity());
+        auto q = filled(count, width, seed, 0.9f);
+        auto out = Tensor(count, width);
+        for (std::size_t t = 0; t < pos + count; ++t)
+            for (std::size_t j = 0; j < width; ++j) {
+                k(t, kv_offset + j) = static_cast<float>((t + 1) * (j + 2)) / 19.0f;
+                v(t, kv_offset + j) = static_cast<float>(2 * t + j + 1) / 7.0f;
+            }
+        mini_llama_detail::attention_cached_head(q, k, v, out, kv_offset, total_len,
+                                                 pos, scores, weighted);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto used = pos + i + 1;
+            std::vector<double> own_scores(used);
+            double mx = -std::numeric_limits<double>::infinity();
+            for (std::size_t t = 0; t < used; ++t) {
+                for (std::size_t j = 0; j < width; ++j)
+                    own_scores[t] += static_cast<double>(q(i, j)) * k(t, kv_offset + j);
+                own_scores[t] /= std::sqrt(static_cast<double>(width));
+                mx = std::max(mx, own_scores[t]);
+            }
+            double denom = 0.0;
+            for (double& sc : own_scores) { sc = std::exp(sc - mx); denom += sc; }
+            for (std::size_t j = 0; j < width; ++j) {
+                double want = 0.0;
+                for (std::size_t t = 0; t < used; ++t)
+                    want += own_scores[t] * v(t, kv_offset + j) / denom;
+                near(out(i, j), want, "strided head must ignore unrelated/masked poisoned entries");
+            }
+        }
+    };
+    check(4, 2, 2, 5, 9);
+    // Reuse the same scratch vectors with shorter and then longer windows and
+    // different selected KV head offsets; no stale weight may leak between calls.
+    check(8, 0, 1, 3, 12);
+    check(0, 1, 3, 6, 21);
+    Tensor q(1, width), out(1, width);
+    auto dispatch = [&](std::size_t off, std::size_t total, std::size_t pos) {
+        mini_llama_detail::attention_cached_head(q, k, v, out, off, total, pos,
+                                                 scores, weighted);
+    };
+    rejects([&]{dispatch(stride - width + 1, 1, 0);}, "strided head slice overflow");
+    rejects([&]{dispatch(0, capacity + 1, 0);}, "strided cache prefix beyond capacity");
+    rejects([&]{dispatch(0, capacity, std::numeric_limits<std::size_t>::max());},
+            "strided query position overflow");
+    rejects([&]{mini_llama_detail::attention_cached_head(q, k, v, out, 0, 1, 0,
+                                                        scores, scores);}, "strided scratch alias");
+    rejects([&]{mini_llama_detail::attention_cached_head(q, k, v, q, 0, 1, 0,
+                                                        scores, weighted);}, "strided output alias");
+}
+
 void verify_attention_offset() {
     Tensor q(2,2),k(5,2),v(5,1,{1.f,2.f,3.f,4.f,1e20f}),out(2,1);
     attention(q,k,v,out,2);
@@ -335,6 +445,9 @@ int main() {
             verify_logits(kv_heads,true);
         }
         verify_attention_offset();
+        verify_strided_attention_head();
+        for (std::size_t kv_heads : {NH, std::size_t{2}, std::size_t{1}})
+            verify_poisoned_cache_suffix(kv_heads);
         verify_logit_transaction();
         auto w=weights(2);verify_group_equivalence(inp,w);
         verify_invalid_and_restart(inp,w);

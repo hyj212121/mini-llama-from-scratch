@@ -13,7 +13,9 @@ VOCAB = 259
 A, B = ord("A") + 3, ord("B") + 3
 
 
-def create(root: Path, untied=False):
+def create(root: Path, untied=False, *, untied_winner=ord("B")):
+    if type(untied_winner) is not int or not 0 <= untied_winner <= 255:
+        raise ValueError("untied_winner must be an exact byte value")
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     model, tokenizer = root / "toy-model.bin", root / "toy-tokenizer.bin"
@@ -51,8 +53,8 @@ def create(root: Path, untied=False):
         f32([1.0] * n)
         f32([0.0] * n)
         classifier = [0.0] * (VOCAB * DIM)
-        classifier[B * DIM] = 2.0  # Force B, distinct from embedding A.
         classifier[A * DIM] = 0.25
+        classifier[(untied_winner + 3) * DIM] = 2.0  # Force the chosen raw-byte token.
         f32(classifier)
     pieces = [b"<unk>", b"<s>", b"</s>"] + [
         f"<0x{i:02X}>".encode("ascii") for i in range(256)]

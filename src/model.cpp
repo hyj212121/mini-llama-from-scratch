@@ -1,5 +1,6 @@
 #include "model.h"
 #include "ops.h"
+#include "ops_detail.h"
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -97,12 +98,13 @@ void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w,
     matmul(x_norm, w.w_k, k);
     matmul(x_norm, w.w_v, v);
 
-    // 2. Cache and attention. Rotate each new key once, and reuse its history
-    // for every query head in its group. No K/V replication in the cache.
+    // 2. Cache and attention. Rotate each new key once, then attend directly
+    // to its strided cache slice for each query in the group. No K/V replication
+    // or history copies; reuse the score and value accumulators across heads.
     Tensor attn_v(x.rows, x.cols);
     Tensor q_h(x.rows, head_dim), k_h(x.rows, head_dim);
-    Tensor k_h_all(total_len, head_dim), v_h_all(total_len, head_dim);
     Tensor out_h(x.rows, head_dim);
+    std::vector<double> scores, weighted;
     if (pos == 0) {
         cache.reset(); // any overwritten old prefix is no longer valid
     }
@@ -123,13 +125,6 @@ void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w,
             }
         }
 
-        for (size_t i = 0; i < total_len; ++i) {
-            for (size_t j = 0; j < head_dim; ++j) {
-                k_h_all(i, j) = cache.key_cache(i, kv_offset + j);
-                v_h_all(i, j) = cache.value_cache(i, kv_offset + j);
-            }
-        }
-
         const size_t first_q_head = kv_h * layout.queries_per_kv;
         for (size_t group_idx = 0; group_idx < layout.queries_per_kv; ++group_idx) {
             const size_t q_offset = (first_q_head + group_idx) * head_dim;
@@ -141,7 +136,9 @@ void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w,
             rope(q_h, pos);
             // Query row i has absolute position pos+i, so keys > pos+i are
             // future tokens even when this is a resumed multi-token chunk.
-            attention(q_h, k_h_all, v_h_all, out_h, pos);
+            mini_llama_detail::attention_cached_head(
+                q_h, cache.key_cache, cache.value_cache, out_h, kv_offset,
+                total_len, pos, scores, weighted);
             for (size_t i = 0; i < x.rows; ++i) {
                 for (size_t j = 0; j < head_dim; ++j) {
                     attn_v(i, q_offset + j) = out_h(i, j);

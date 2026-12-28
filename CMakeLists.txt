@@ -5,7 +5,11 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
 
-option(MINI_LLAMA_BUILD_BENCHMARKS "Build the CPU operator microbenchmark" OFF)
+option(MINI_LLAMA_BUILD_BENCHMARKS "Build the CPU operator and decode microbenchmarks" OFF)
+option(MINI_LLAMA_BENCH_COUNT_ALLOCATIONS "Build the decode benchmark with requested-allocation instrumentation" OFF)
+if(MINI_LLAMA_BENCH_COUNT_ALLOCATIONS AND NOT MINI_LLAMA_BUILD_BENCHMARKS)
+    message(FATAL_ERROR "Allocation instrumentation requires MINI_LLAMA_BUILD_BENCHMARKS")
+endif()
 option(MINI_LLAMA_ENABLE_SANITIZERS "Enable address and undefined-behavior sanitizers for local tests" OFF)
 
 if(MINI_LLAMA_ENABLE_SANITIZERS AND
@@ -17,7 +21,8 @@ function(mini_llama_configure_target target)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     target_compile_features(${target} PRIVATE cxx_std_20)
     if(MSVC)
-        target_compile_options(${target} PRIVATE /W4 /permissive-)
+        # The tokenizer regressions contain deliberate UTF-8 literals.
+        target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
@@ -60,6 +65,11 @@ if(BUILD_TESTING)
     mini_llama_configure_target(mini_llama_test_ops)
     add_test(NAME ops COMMAND mini_llama_test_ops)
 
+    add_executable(mini_llama_test_gemv tests/test_gemv.cpp)
+    target_link_libraries(mini_llama_test_gemv PRIVATE mini_llama::core)
+    mini_llama_configure_target(mini_llama_test_gemv)
+    add_test(NAME gemv COMMAND mini_llama_test_gemv)
+
     add_executable(mini_llama_test_inference tests/test_inference.cpp)
     target_link_libraries(mini_llama_test_inference PRIVATE mini_llama::core)
     mini_llama_configure_target(mini_llama_test_inference)
@@ -78,7 +88,7 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli_smoke.py"
             --exe "$<TARGET_FILE:mini_llama>")
-    set_tests_properties(ops inference checkpoint cli_help cli_version cli_smoke
+    set_tests_properties(ops gemv inference checkpoint cli_help cli_version cli_smoke
         PROPERTIES TIMEOUT 120)
 endif()
 
@@ -86,6 +96,23 @@ if(MINI_LLAMA_BUILD_BENCHMARKS)
     add_executable(mini_llama_bench_ops benchmarks/bench_ops.cpp)
     target_link_libraries(mini_llama_bench_ops PRIVATE mini_llama::core)
     mini_llama_configure_target(mini_llama_bench_ops)
+
+    add_executable(mini_llama_bench_gemv benchmarks/bench_gemv.cpp)
+    target_link_libraries(mini_llama_bench_gemv PRIVATE mini_llama::core)
+    mini_llama_configure_target(mini_llama_bench_gemv)
+
+    add_executable(mini_llama_bench_decode benchmarks/bench_decode.cpp)
+    target_link_libraries(mini_llama_bench_decode PRIVATE mini_llama::core)
+    mini_llama_configure_target(mini_llama_bench_decode)
+
+    if(MINI_LLAMA_BENCH_COUNT_ALLOCATIONS)
+        # Separately build instrumented requested-allocation measurements.
+        # Do not use this target's timings as uninstrumented performance data.
+        add_executable(mini_llama_bench_decode_allocations benchmarks/bench_decode.cpp)
+        target_compile_definitions(mini_llama_bench_decode_allocations PRIVATE MINI_LLAMA_BENCH_COUNT_ALLOCATIONS=1)
+        target_link_libraries(mini_llama_bench_decode_allocations PRIVATE mini_llama::core)
+        mini_llama_configure_target(mini_llama_bench_decode_allocations)
+    endif()
 endif()
 
 # Allow consumers to find_package(mini_llama CONFIG REQUIRED) and link

@@ -1,11 +1,11 @@
-# Operator microbenchmark
+# First optimization pass: operator microbenchmark
 
 This is a controlled comparison of selected CPU operators, **not end-to-end language-model throughput**. It uses deterministic synthetic inputs, no pretrained checkpoints or training data.
 
 ## Measured environment
 
 - Baseline: original repository commit [6fd0443e517aefc2f3f96de79fcc5c5d7862b4ae](https://github.com/zianyan233/mini-llama-from-scratch/tree/6fd0443e517aefc2f3f96de79fcc5c5d7862b4ae).
-- Candidate: the upgraded CPU operator implementation in this development revision.
+- Candidate: the first published upgrade [0c49b7fd4a09e5d2b249e5d7f1b7fc5fc755c5e1](https://github.com/zianyan233/mini-llama-from-scratch/tree/0c49b7fd4a09e5d2b249e5d7f1b7fc5fc755c5e1), before the subsequent CPU-kernel changes.
 - Machine: Linux x86_64 cloud VM, CPU model string AMD EPYC 9V74 80-Core Processor. Each benchmark process was pinned to the same logical CPU (CPU 3); these are not measurements using all cores.
 - Compiler: GCC 14.2.0 (Debian 14.2.0-19), with identical flags `-std=c++20 -O3 -DNDEBUG -fPIC` for baseline and candidate.
 - Benchmark: one initial numerical comparison against an independent scalar double-precision reference, two warmups, then nine timed samples per operator per trial. Checksums and a further reference check are outside the timed interval. Run order was baseline → candidate → candidate → baseline, sequentially on the same CPU.
@@ -47,30 +47,34 @@ The measured candidate source inputs had SHA-256:
 | `include/ops.h` | `327e8113c31eb385c4d0e4fa7ebeea15b38727152cf6281545b62e2821b157df` |
 | `include/tensor.h` | `bc8a4c3df3e2a72578934241b929c8fda85fa4e4cc8b13afba18be9aecd6a285` |
 
-This records the measured source before a comment-only English translation pass. Review confirmed that the operator/header non-comment bytes were identical after translation, so the current operator implementation retains the measured logic. Record any subsequent code changes when replicating.
+This records the measured source before a comment-only English translation pass. Review confirmed that the operator/header non-comment bytes were identical after translation in the first published upgrade `0c49b7f`. Later revisions modify operator logic; the following reproduction deliberately extracts the benchmark and both operator implementations from the exact historical commits.
 
 ## Reproduce the comparison
 
-Run from the project root using Bash on Linux with GCC and `taskset`. Select a logical CPU available to your process (CPU 3 below). The old Git revision must be accessible; only its operator sources are needed, not its historical model or training files.
+Run from the project root using Bash on Linux with GCC and `taskset`. Select a logical CPU available to your process (CPU 3 below). Both historical Git revisions must be accessible; only their operator sources and the first upgrade's benchmark source are needed, not historical model or training files.
 
 ```sh
 set -eu
 base=6fd0443e517aefc2f3f96de79fcc5c5d7862b4ae
+candidate=0c49b7fd4a09e5d2b249e5d7f1b7fc5fc755c5e1
 work="$(mktemp -d)"
 cpu=3
 mkdir -p "$work/baseline/include" "$work/baseline/src"
+mkdir -p "$work/candidate/include" "$work/candidate/src"
 
 for f in include/tensor.h include/ops.h src/ops.cpp; do
   git show "$base:$f" > "$work/baseline/$f"
+  git show "$candidate:$f" > "$work/candidate/$f"
 done
+git show "$candidate:benchmarks/bench_ops.cpp" > "$work/bench_ops.cpp"
 
 g++ -std=c++20 -O3 -DNDEBUG -fPIC \
   -I"$work/baseline/include" \
-  "$work/baseline/src/ops.cpp" benchmarks/bench_ops.cpp \
+  "$work/baseline/src/ops.cpp" "$work/bench_ops.cpp" \
   -o "$work/baseline-bench"
 
 g++ -std=c++20 -O3 -DNDEBUG -fPIC \
-  -Iinclude src/ops.cpp benchmarks/bench_ops.cpp \
+  -I"$work/candidate/include" "$work/candidate/src/ops.cpp" "$work/bench_ops.cpp" \
   -o "$work/candidate-bench"
 
 taskset -c "$cpu" "$work/baseline-bench" 9 > "$work/baseline-trial1.csv"

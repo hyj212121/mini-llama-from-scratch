@@ -11,12 +11,20 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    name: ${{ matrix.runner }} / ${{ matrix.arch }} / ${{ matrix.config }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        build_type: [Debug, Release]
+        include:
+          - {runner: ubuntu-24.04, system: Linux, arch: x64, config: Debug}
+          - {runner: ubuntu-24.04, system: Linux, arch: x64, config: Release}
+          - {runner: ubuntu-24.04-arm, system: Linux, arch: arm64, config: Release}
+          - {runner: macos-15-intel, system: macOS, arch: x64, config: Release}
+          - {runner: macos-15, system: macOS, arch: arm64, config: Release}
+          - {runner: windows-2022, system: Windows, arch: x64, config: Release}
+          - {runner: windows-11-arm, system: Windows, arch: arm64, config: Release}
     env:
       GIT_LFS_SKIP_SMUDGE: "1"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -26,32 +34,26 @@ jobs:
           persist-credentials: false
           lfs: false
           sparse-checkout: |
+            .github
             include
             src
             tests
             docs
             cmake
             benchmarks
-      - name: Toolchain
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13.17"
+          architecture: ${{ matrix.arch }}
+      - name: Native build, regressions, and installed consumer
+        shell: python
         run: |
-          cmake --version
-          c++ --version
-          python3 --version
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DBUILD_TESTING=ON -DMINI_LLAMA_BUILD_BENCHMARKS=ON
-      - name: Build
-        run: cmake --build build --parallel 2
-      - name: Test tiny repository fixtures
-        shell: bash
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/mini-llama-ctest.log"
-          ctest --test-dir build --output-on-failure --no-tests=error 2>&1 | tee "$log"
-          if grep -Eq '\*\*\*Not Run|\(Skipped\)|\(Disabled\)' "$log"; then
-            echo 'Required regression tests must not be skipped' >&2
-            exit 1
-          fi
-      - name: Installed executable smoke
-        run: |
-          cmake --install build --prefix "$RUNNER_TEMP/mini-llama-install"
-          "$RUNNER_TEMP/mini-llama-install/bin/mini_llama" --version
+          import runpy
+          import sys
+          sys.argv = [
+              ".github/verify_native.py",
+              "--system", "${{ matrix.system }}",
+              "--arch", "${{ matrix.arch }}",
+              "--config", "${{ matrix.config }}",
+          ]
+          runpy.run_path(sys.argv[0], run_name="__main__")

@@ -1,0 +1,5 @@
+mode,case,dim,hidden,layers,heads,kv_heads,vocab,prefix_tokens,decode_tokens,untied,repeats,median_ms,min_ms,max_ms,tokens_per_second,allocation_calls_min,allocation_calls_max,allocation_requested_bytes_min,allocation_requested_bytes_max,checksum,reference_checksum,max_abs_error
+time,tiny_gqa,32,64,2,4,2,257,16,32,0,11,1.20018,0.405531,2.669766,26662.6672666,,,,,4089.8500828,4089.85070706,1.22203411212e-06
+time,moderate_gqa_short,288,768,2,6,2,2048,32,16,0,11,29.091545,15.35931,65.755664,549.987977607,,,,,24036.0690641,24036.0691839,3.00241452464e-05
+time,moderate_gqa_long,288,768,2,6,2,2048,192,16,0,11,23.638764,17.836966,184.180674,676.854339762,,,,,41768.7018955,41768.705331,2.01058341887e-05
+time,moderate_mha_untied,288,768,2,6,6,2048,64,16,1,11,27.297882,18.815456,45.43056,586.126059157,,,,,3094.60133025,3094.60204652,1.16595778832e-06
