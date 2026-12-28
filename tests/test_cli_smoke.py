@@ -40,7 +40,7 @@ def main(exe):
 
         # Regression for the original current/next-token off-by-one: exactly
         # one requested token emits that sampled token, not the prefilling prompt.
-        single = ["--model", model, "--tokenizer", tok, "--prompt", "A", "--no-bos"]
+        single = ["--model", model, "--tokenizer", tok, "--prompt", "B", "--no-bos"]
         p=run(exe,*single,"--no-eos","--max-tokens","1")
         require(p.returncode==0 and p.stdout==b"A" and
                 re.search(rb"generated_tokens\s*[:=]\s*1\b",p.stderr),
