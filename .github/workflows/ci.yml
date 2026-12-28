@@ -56,4 +56,7 @@ jobs:
               "--arch", "${{ matrix.arch }}",
               "--config", "${{ matrix.config }}",
           ]
+          import subprocess
+          subprocess.run([sys.executable, "-B", "-m", "unittest", "discover",
+                          "-s", ".github", "-p", "test_verify_native.py", "-v"], check=True)
           runpy.run_path(sys.argv[0], run_name="__main__")

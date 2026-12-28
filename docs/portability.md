@@ -15,11 +15,11 @@ The expanded continuous integration workflow is configured for the following sta
 | macOS 15 (Intel) | x86-64 | AppleClang / Unix Makefiles | Release |
 | macOS 15 (Apple Silicon) | ARM64 | AppleClang / Unix Makefiles | Release |
 | Windows Server 2022 | x86-64 | MSVC / Visual Studio 17 2022 | Release |
-| Windows 11 ARM | ARM64 | MSVC / Visual Studio 17 2022 | Release |
+| Windows 11 ARM | ARM64 | MSVC / Visual Studio 18 2026 | Release |
 
-These rows describe **configured validation targets**, not already established support for every platform. This revision's local Linux x86-64 validation passed all seven Release CTest targets, the installed CLI regression and a separate installed CMake consumer (one test), plus all four benchmark executable smoke runs. The Debug AddressSanitizer/UndefinedBehaviorSanitizer suite passed all seven with leak detection disabled; LeakSanitizer is unverified due to the sandbox restriction. The local toolchain was GCC 14.2.0, CMake 3.31.10 and Python 3.12.16. The previous published revision `0c49b7fd4a09e5d2b249e5d7f1b7fc5fc755c5e1` passed [Linux x86-64 Debug/Release public CI](https://github.com/zianyan233/mini-llama-from-scratch/actions/runs/52286277598). Results for the expanded matrix require actual successful jobs on that revision's successor. Check [workflow runs](https://github.com/zianyan233/mini-llama-from-scratch/actions) for the exact revision and job outcomes.
+These rows describe **configured validation targets**, not already established support for every platform. This revision's local Linux x86-64 validation passed all seven Release CTest targets, the installed CLI regression and a separate installed CMake consumer (one test), plus all four benchmark executable smoke runs. The Debug AddressSanitizer/UndefinedBehaviorSanitizer suite passed all seven with leak detection disabled; LeakSanitizer is unverified due to the sandbox restriction. The local toolchain was GCC 14.2.0, CMake 3.31.10 and Python 3.12.16. The previous published revision `0c49b7fd4a09e5d2b249e5d7f1b7fc5fc755c5e1` passed [Linux x86-64 Debug/Release public CI](https://github.com/zianyan233/mini-llama-from-scratch/actions/runs/52286277598). The first expanded public run at `0ae895b` passed [four complete jobs](https://github.com/zianyan233/mini-llama-from-scratch/actions/runs/52293557214): Ubuntu x86-64 Debug/Release, Ubuntu ARM64 Release and Windows x86-64 Release. Both macOS jobs built the engine and passed all seven tests, but the verifier rejected a newer CTest console summary before installation checks. The Windows ARM64 image uses Visual Studio 2026, so the earlier Visual Studio 2022 generator failed to configure. The revised verifier checks the CTest JUnit results, discovers the actual matching Visual Studio installation using the installed Microsoft `vswhere` utility, and selects the Visual Studio 2026 generator on that ARM64 target; the remaining complete jobs still require successful public verification. Check [workflow runs](https://github.com/zianyan233/mini-llama-from-scratch/actions) for the exact revision and job outcomes.
 
-The workflow uses pinned action revisions and a pinned Python interpreter for the tiny fixture tests, never downloads pretrained weights or historical training data, and uses no repository secrets or write permission. Each job verifies host/target architecture, actual compiler identity, required regression execution, and architecture and behavior of the installed CLI and a separate installed-library consumer. Failed, skipped or unavailable jobs are not support evidence.
+The workflow uses pinned action revisions and a pinned Python interpreter for the tiny fixture tests, never downloads pretrained weights or historical training data, and uses no repository secrets or write permission. Each job verifies host/target architecture, actual compiler identity, required regression execution using a fresh JUnit report and CTest exit status, and architecture and behavior of the installed CLI and a separate installed-library consumer. The CI verifier requires CTest 3.21 or newer for JUnit output; ordinary source builds retain the CMake 3.20 minimum. Failed, skipped or unavailable jobs are not support evidence.
 
 ## Build and try
 
@@ -33,7 +33,7 @@ cmake --build build --config Release --parallel 2
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-On Windows, use an installed Visual Studio 2022 C++ toolchain and PowerShell. Set `-A ARM64` instead of `-A x64` when building on a validated ARM64 runner/toolchain.
+On Windows x86-64, use an installed Visual Studio 2022 C++ toolchain and PowerShell. On the Windows 11 ARM64 hosted image, the installed Visual Studio 2026 ARM64 C++ toolchain requires CMake 4.2 or newer; use `-G "Visual Studio 18 2026" -A ARM64` for both the engine and its separate consumer instead of the x64 generator/architecture below.
 
 ```powershell
 cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
@@ -48,7 +48,7 @@ python tests/test_cli_smoke.py --exe (Join-Path $prefix "bin\mini_llama.exe")
 
 For a Visual Studio generator, the uninstalled executable normally lives under `build-win/Release/mini_llama.exe`; for a Unix single-configuration generator, it normally lives in `build/mini_llama`. A runtime-only build can use `-DBUILD_TESTING=OFF` and does not require Python.
 
-The CLI and library use local paths and byte-oriented tokenization; model-file path encoding and terminal presentation are platform-dependent. The installed local Linux CLI regression verified exact LF/NUL output bytes. The Windows executable sets binary output mode, but its raw output behavior must be confirmed by the actual Windows regression runs. Use an appropriate byte-capable output consumer.
+The CLI and library use local paths and byte-oriented tokenization; model-file path encoding and terminal presentation are platform-dependent. The installed local Linux CLI regression verified exact LF/NUL output bytes. The Windows executable sets binary output mode; the complete Windows x86-64 regression passed, while Windows ARM64 still requires complete verification. Use an appropriate byte-capable output consumer.
 
 ## Embed from CMake
 

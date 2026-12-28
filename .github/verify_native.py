@@ -14,6 +14,8 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 
 
 def require(condition: bool, message: str) -> None:
@@ -88,10 +90,46 @@ def compiler_identity(build: Path) -> tuple[str, str]:
     return identity.group(1), version.group(1)
 
 
+def windows_generator(platform_name: str) -> str:
+    # Match the Visual Studio installations on the actual hosted images.
+    return "Visual Studio 18 2026" if platform_name == "ARM64" else "Visual Studio 17 2022"
+
+
+def visual_studio_instance(instances, major: int) -> tuple[Path, str]:
+    require(isinstance(instances, list) and len(instances) == 1,
+            f"expected one complete Visual Studio {major} installation")
+    instance = instances[0]
+    require(isinstance(instance, dict) and instance.get("isComplete") is True and
+            instance.get("isLaunchable") is True, "Visual Studio installation is not usable")
+    version = instance.get("installationVersion")
+    require(isinstance(version, str) and
+            re.fullmatch(rf"{major}\.\d+\.\d+\.\d+", version) is not None,
+            f"unexpected Visual Studio installation version: {version}")
+    path = Path(instance["installationPath"])
+    require(path.is_absolute() and path.is_dir(), "Visual Studio installation path is missing")
+    return path.resolve(), version
+
+
+def find_visual_studio(platform_name: str) -> Path:
+    major = 18 if platform_name == "ARM64" else 17
+    # vswhere ships in this fixed Microsoft Visual Studio Installer location.
+    vswhere = (Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio" /
+               "Installer" / "vswhere.exe")
+    require(vswhere.is_file(), "Visual Studio Installer vswhere.exe is unavailable")
+    args = [str(vswhere), "-latest", "-products", "*", "-version",
+            f"[{major}.0,{major + 1}.0)", "-format", "json", "-utf8"]
+    print("+", json.dumps(args), flush=True)
+    result = subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True,
+                            encoding="utf-8-sig")
+    instance, version = visual_studio_instance(json.loads(result.stdout), major)
+    print(f"Visual Studio installation={version} at {instance}", flush=True)
+    return instance
+
+
 def cmake_platform(system: str, arch: str, config: str) -> tuple[list[str], str, str | None]:
     if system == "Windows":
         platform_name = "x64" if arch == "x64" else "ARM64"
-        generator = "Visual Studio 17 2022"
+        generator = windows_generator(platform_name)
         return ["-G", generator, "-A", platform_name], "MSVC", platform_name
     compiler, identity = ("g++", "GNU") if system == "Linux" else ("clang++", "AppleClang")
     generator = "Unix Makefiles"
@@ -103,19 +141,48 @@ def cmake_platform(system: str, arch: str, config: str) -> tuple[list[str], str,
     return args, identity, None
 
 
-def check_config(build: Path, expected_id: str, expected_platform: str | None) -> None:
+def check_config(build: Path, expected_id: str, expected_platform: str | None,
+                 expected_instance: Path | None = None) -> None:
     identity, version = compiler_identity(build)
     print(f"C++ compiler={identity} {version}", flush=True)
     require(identity == expected_id, f"expected C++ compiler {expected_id}, got {identity}")
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     if expected_platform is not None:
-        require(cache_value(cache, "CMAKE_GENERATOR") == "Visual Studio 17 2022",
+        require(cache_value(cache, "CMAKE_GENERATOR") == windows_generator(expected_platform),
                 "unexpected Windows generator")
         require(cache_value(cache, "CMAKE_GENERATOR_PLATFORM").lower() == expected_platform.lower(),
                 "unexpected Visual Studio target architecture")
+        require(expected_instance is not None and
+                Path(cache_value(cache, "CMAKE_GENERATOR_INSTANCE")).resolve() == expected_instance,
+                "unexpected Visual Studio installation selected by CMake")
     else:
         require(cache_value(cache, "CMAKE_GENERATOR") == "Unix Makefiles",
                 "unexpected Unix generator")
+
+
+def validate_junit(report: Path, expected_names: set[str]) -> None:
+    """Require one completed CTest JUnit result for every registered test."""
+    require(bool(expected_names), "no expected CTest names")
+    suite = ET.parse(report).getroot()
+    require(suite.tag == "testsuite", "unexpected CTest JUnit root")
+    require(suite.get("tests") == str(len(expected_names)),
+            "CTest JUnit test count does not match the registered set")
+    for field in ("failures", "disabled", "skipped"):
+        require(suite.get(field) == "0", f"CTest JUnit has missing or nonzero {field}")
+    # CTest 3.31 and 4.4/4.5 omit this otherwise standard JUnit counter.
+    require(suite.get("errors", "0") == "0", "CTest JUnit reports errors")
+    cases = suite.findall("testcase")
+    require(len(suite.findall(".//testcase")) == len(cases),
+            "unexpected nested CTest JUnit test case")
+    require(not any(node.tag in {"failure", "error", "skipped", "disabled"}
+                    for node in suite.iter()),
+            "CTest JUnit contains a nonpassing result")
+    names = {case.get("name") for case in cases}
+    require(len(cases) == len(expected_names) and names == expected_names,
+            "CTest JUnit test names are missing, duplicated, or unexpected")
+    for case in cases:
+        require(case.get("status") == "run",
+                f"CTest JUnit test did not complete: {case.get('name')}")
 
 
 def run_tests(build: Path, config: str, required: set[str] | None = None) -> None:
@@ -125,17 +192,21 @@ def run_tests(build: Path, config: str, required: set[str] | None = None) -> Non
     registered = json.loads(p.stdout)["tests"]
     names = {test["name"] for test in registered}
     require(bool(names), "no CTest tests registered")
+    require(len(names) == len(registered), "duplicate registered CTest test names")
     require(required is None or required <= names,
             "one or more required CTest tests are not registered")
     for test in registered:
         for prop in test.get("properties", []):
             if prop["name"] == "DISABLED" and prop["value"] not in (False, 0, "FALSE", "OFF", "0"):
                 raise RuntimeError(f"required regression run contains a disabled test: {test['name']}")
-    out = captured(base + ["--output-on-failure", "--no-tests=error"])
-    require(re.search(r"\*\*\*(?:Not Run|Skipped|Disabled)|\(Skipped\)|\(Disabled\)", out, re.I) is None,
-            "required regression run contains a skipped test")
-    require(f"0 tests failed out of {len(registered)}" in out,
-            "CTest did not report success for the complete registered test set")
+    # Use a fresh machine-readable report rather than version-dependent console
+    # summaries. CTest's exit code alone does not reject every skipped test.
+    with tempfile.TemporaryDirectory(prefix="ctest-junit-", dir=build) as directory:
+        report = Path(directory) / "results.xml"
+        captured(base + ["--output-on-failure", "--no-tests=error",
+                         "--output-junit", str(report.resolve())])
+        validate_junit(report, names)
+    print(f"Verified all {len(names)} registered CTest JUnit results", flush=True)
 
 
 def main() -> None:
@@ -160,10 +231,14 @@ def main() -> None:
     cmake_args, identity, generator_platform = cmake_platform(system, args.arch, args.config)
 
     call(["cmake", "--version"])
+    instance = None
+    if generator_platform is not None:
+        instance = find_visual_studio(generator_platform)
+        cmake_args.append(f"-DCMAKE_GENERATOR_INSTANCE={instance.as_posix()}")
     call(["cmake", "-S", ".", "-B", str(build), *cmake_args,
           "-DBUILD_TESTING=ON", "-DMINI_LLAMA_BUILD_BENCHMARKS=ON",
           f"-DPython3_EXECUTABLE={sys.executable}"])
-    check_config(build, identity, generator_platform)
+    check_config(build, identity, generator_platform, instance)
     call(["cmake", "--build", str(build), "--config", args.config, "--parallel", "2"])
     run_tests(build, args.config, {"ops", "gemv", "inference", "checkpoint", "cli_help",
                                   "cli_version", "cli_smoke"})
@@ -181,7 +256,7 @@ def main() -> None:
     call(["cmake", "-S", "tests/consumer", "-B", str(consumer), *cmake_args,
           "-DBUILD_TESTING=ON", f"-DCMAKE_PREFIX_PATH={prefix}", "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
           "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF"])
-    check_config(consumer, identity, generator_platform)
+    check_config(consumer, identity, generator_platform, instance)
     package_dir = Path(cache_value((consumer / "CMakeCache.txt").read_text(encoding="utf-8"),
                                    "mini_llama_DIR")).resolve()
     require(package_dir.is_relative_to(prefix.resolve()),
