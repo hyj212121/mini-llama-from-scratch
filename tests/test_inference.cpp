@@ -1,0 +1,347 @@
+// Original independent inference regression oracle for mini-llama-from-scratch.
+// Uses only tiny deterministic synthetic tensors, not any real model.
+#include "model.h"
+#include "ops.h"
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr std::size_t D = 16, H = 13, S = 8, NH = 4, HD = D / NH;
+using Vec = std::vector<double>;
+void require(bool ok, const std::string& what) {
+    if (!ok) throw std::runtime_error(what);
+}
+void near(double got, double expected, const std::string& what) {
+    if (!std::isfinite(got) || std::abs(got - expected) > 3e-5 + 3e-5 * std::abs(expected))
+        throw std::runtime_error(what + ": got " + std::to_string(got) +
+                                 ", expected " + std::to_string(expected));
+}
+Tensor filled(std::size_t r, std::size_t c, int seed, float scale = 0.17f) {
+    Tensor t(r, c);
+    for (std::size_t i = 0; i < t.data.size(); ++i) {
+        // Exact binary-fraction-like input pattern with distinct columns/heads.
+        const int j = static_cast<int>((i * 17 + (i / c) * 7 + seed * 11) % 37);
+        t.data[i] = (j - 18) * (scale / 18.0f);
+    }
+    return t;
+}
+TransformerBlockWeights weights(std::size_t kv_heads) {
+    TransformerBlockWeights w;
+    w.attn_norm_w = Tensor(1, D);
+    w.ffn_norm_w = Tensor(1, D);
+    for (std::size_t j = 0; j < D; ++j) {
+        w.attn_norm_w(0, j) = 0.8f + static_cast<float>(j) * 0.07f;
+        w.ffn_norm_w(0, j) = 1.1f - static_cast<float>(j) * 0.03f;
+    }
+    w.w_q = filled(D, D, 3, 0.40f);
+    w.w_k = filled(D, kv_heads * HD, 4, 0.35f);
+    w.w_v = filled(D, kv_heads * HD, 7, 0.45f);
+    w.w_o = filled(D, D, 11, 0.31f);
+    w.w_gate = filled(D, H, 13, 0.25f);
+    w.w_up = filled(D, H, 17, 0.21f);
+    w.w_down = filled(H, D, 19, 0.24f);
+    return w;
+}
+Vec row(const Tensor& t, std::size_t i) {
+    Vec x(t.cols);
+    for (std::size_t j=0;j<t.cols;++j) x[j]=t(i,j);
+    return x;
+}
+Vec norm(const Vec& x, const Tensor& w) {
+    double ss=0;
+    for (double v:x) ss += v*v;
+    Vec y(x.size());
+    double r=std::sqrt(ss/static_cast<double>(x.size()) + 1e-5);
+    for (std::size_t j=0;j<x.size();++j) y[j]=(x[j]/r)*w.data[j];
+    return y;
+}
+Vec project(const Vec& x,const Tensor& w) {
+    require(x.size()==w.rows,"reference projection shape mismatch");
+    Vec y(w.cols);
+    for (std::size_t j=0;j<w.cols;++j)
+        for (std::size_t k=0;k<w.rows;++k) y[j]+=x[k]*static_cast<double>(w(k,j));
+    return y;
+}
+void rotate(Vec& v,std::size_t heads,std::size_t pos) {
+    require(v.size()==heads*HD,"reference head shape");
+    for (std::size_t h=0;h<heads;++h) for(std::size_t j=0;j<HD;j+=2) {
+        double angle=static_cast<double>(pos)/std::pow(10000.0,static_cast<double>(j)/HD);
+        double c=std::cos(angle), s=std::sin(angle);
+        std::size_t k=h*HD+j;
+        double a=v[k], b=v[k+1];
+        v[k]=a*c-b*s; v[k+1]=a*s+b*c;
+    }
+}
+struct Ref { std::vector<Vec> out, k, v; };
+Ref reference(const Tensor& inputs,const TransformerBlockWeights& w,std::size_t kv_heads) {
+    // Recompute full causal attention from original inputs, deliberately not using
+    // production matmul, softmax, attention, RoPE, cache, RMSNorm, or FFN.
+    Ref r;
+    std::vector<Vec> q;
+    for (std::size_t p=0;p<inputs.rows;++p) {
+        auto n=norm(row(inputs,p),w.attn_norm_w);
+        q.push_back(project(n,w.w_q));
+        r.k.push_back(project(n,w.w_k)); r.v.push_back(project(n,w.w_v));
+        rotate(q.back(),NH,p); rotate(r.k.back(),kv_heads,p);
+    }
+    for (std::size_t p=0;p<inputs.rows;++p) {
+        Vec a(D);
+        for (std::size_t h=0;h<NH;++h) {
+            const std::size_t group=h/(NH/kv_heads);
+            Vec scores(p+1); double maxs=-std::numeric_limits<double>::infinity();
+            for (std::size_t t=0;t<=p;++t) {
+                for (std::size_t j=0;j<HD;++j)
+                    scores[t]+=q[p][h*HD+j]*r.k[t][group*HD+j];
+                scores[t]/=std::sqrt(static_cast<double>(HD));
+                maxs=std::max(maxs,scores[t]);
+            }
+            double z=0;
+            for(double& s:scores){s=std::exp(s-maxs);z+=s;}
+            for (std::size_t t=0;t<=p;++t)
+                for(std::size_t j=0;j<HD;++j)
+                    a[h*HD+j]+=(scores[t]/z)*r.v[t][group*HD+j];
+        }
+        Vec x=row(inputs,p), delta=project(a,w.w_o);
+        for (std::size_t j=0;j<D;++j)x[j]+=delta[j];
+        auto n=norm(x,w.ffn_norm_w);
+        auto gate=project(n,w.w_gate), up=project(n,w.w_up);
+        for (std::size_t j=0;j<H;++j)
+            gate[j]=(gate[j]/(1+std::exp(-gate[j])))*up[j];
+        delta=project(gate,w.w_down);
+        for (std::size_t j=0;j<D;++j)x[j]+=delta[j];
+        r.out.push_back(std::move(x));
+    }
+    return r;
+}
+Tensor slice(const Tensor& x,std::size_t pos,std::size_t count) {
+    Tensor result(count,x.cols);
+    for(std::size_t i=0;i<count;++i)for(std::size_t j=0;j<x.cols;++j) result(i,j)=x(pos+i,j);
+    return result;
+}
+void block(Tensor& x,std::size_t pos,const TransformerBlockWeights& w,KVCache& cache,std::size_t kv_heads) {
+#ifdef MINI_LLAMA_QA_BASELINE
+    require(kv_heads==NH,"unsafe baseline GQA intentionally not run");
+    transformer_block(x,pos,w,cache,NH);
+#else
+    transformer_block(x,pos,w,cache,NH,kv_heads);
+#endif
+}
+void verify_cache(const KVCache& cache,const Ref& ref,std::size_t active,std::size_t kv_heads) {
+#ifndef MINI_LLAMA_QA_BASELINE
+    require(cache.valid_tokens==active,"cache append length must be exact");
+#endif
+    require(cache.key_cache.cols==kv_heads*HD && cache.value_cache.cols==kv_heads*HD,
+            "KV storage must use KV head count, not query head count");
+    for(std::size_t p=0;p<active;++p)for(std::size_t j=0;j<kv_heads*HD;++j) {
+        near(cache.key_cache(p,j),ref.k[p][j],"rotated cached K");
+        near(cache.value_cache(p,j),ref.v[p][j],"cached V");
+    }
+}
+void verify_partition(const Tensor& inp,const TransformerBlockWeights& w,std::size_t kv_heads,
+                      const std::vector<std::size_t>& parts) {
+    auto ref=reference(inp,w,kv_heads);
+    KVCache cache(S,kv_heads*HD); std::size_t pos=0;
+    for(std::size_t n:parts) {
+        auto x=slice(inp,pos,n); block(x,pos,w,cache,kv_heads);
+        for(std::size_t i=0;i<n;++i)for(std::size_t j=0;j<D;++j)
+            near(x(i,j),ref.out[pos+i][j],"causal chunk output at absolute pos "+std::to_string(pos+i));
+        pos+=n;
+        verify_cache(cache,ref,pos,kv_heads);
+    }
+    require(pos==inp.rows,"test partition total");
+}
+void verify_prefix(const Tensor& inp,const TransformerBlockWeights& w,std::size_t kv_heads) {
+    auto a=inp;auto b=inp;
+    for(std::size_t p=3;p<b.rows;++p)for(std::size_t j=0;j<D;++j)b(p,j)*=-4.0f;
+    KVCache ca(S,kv_heads*HD),cb(S,kv_heads*HD);
+    block(a,0,w,ca,kv_heads);block(b,0,w,cb,kv_heads);
+    for(std::size_t p=0;p<3;++p)for(std::size_t j=0;j<D;++j)
+        near(a(p,j),b(p,j),"a future token must not change prefix output");
+}
+#ifndef MINI_LLAMA_QA_BASELINE
+void verify_group_equivalence(const Tensor& inp, const TransformerBlockWeights& grouped) {
+    auto mha=grouped;
+    mha.w_k=Tensor(D,D);mha.w_v=Tensor(D,D);
+    for(std::size_t i=0;i<D;++i)for(std::size_t h=0;h<NH;++h)for(std::size_t j=0;j<HD;++j) {
+        std::size_t g=h/2;
+        mha.w_k(i,h*HD+j)=grouped.w_k(i,g*HD+j);
+        mha.w_v(i,h*HD+j)=grouped.w_v(i,g*HD+j);
+    }
+    auto a=inp,b=inp;
+    KVCache ca(S,2*HD),cb(S,D);
+    block(a,0,grouped,ca,2);block(b,0,mha,cb,NH);
+    for(std::size_t i=0;i<a.data.size();++i)near(a.data[i],b.data[i],"GQA equals repeated-KV MHA");
+}
+template<class F> void rejects(F&& f,const std::string& name) {
+    bool caught=false;
+    try {f();} catch(const std::exception&) {caught=true;}
+    require(caught,name+" must reject at runtime, not rely on assert");
+}
+void verify_attention_offset() {
+    Tensor q(2,2),k(5,2),v(5,1,{1.f,2.f,3.f,4.f,1e20f}),out(2,1);
+    attention(q,k,v,out,2);
+    near(out(0,0),2.0,"offset causal query only keys 0..2");
+    near(out(1,0),2.5,"offset causal query only keys 0..3; masked large future value");
+    Tensor one(1,2),legacy(1,1);
+    attention(one,k,v,legacy);
+    near(legacy(0,0), (1e20+10.0)/5.0,"legacy single decode sees full key prefix");
+    rejects([&]{attention(q,k,v,out,4);},"query offset beyond available causal keys");
+}
+void verify_logit_transaction() {
+    LLaMAModel m; m.config={2,1,1,1,1,3,2};
+    TransformerBlockWeights w;
+    w.attn_norm_w=Tensor(1,2,{1.f,1.f}); w.ffn_norm_w=Tensor(1,2,{1.f,1.f});
+    w.w_q=Tensor(2,2);w.w_k=Tensor(2,2);w.w_v=Tensor(2,2);w.w_o=Tensor(2,2);
+    w.w_gate=Tensor(2,1);w.w_up=Tensor(2,1);w.w_down=Tensor(1,2);
+    m.layers.push_back(w);m.caches.emplace_back(2,2);
+    m.token_embedding_table=Tensor(3,2,{1.f,1.f,1.f,1.f,1.f,1.f});
+    m.final_norm_w=Tensor(1,2,{1.f,1.f});m.classifier=Tensor(3,2);
+    Tensor logits(1,3);forward(m,1,0,logits);
+    auto beforeLogits=logits.data;auto k0=row(m.caches[0].key_cache,0);auto v0=row(m.caches[0].value_cache,0);
+    m.classifier(2,0)=std::numeric_limits<float>::max();
+    m.classifier(2,1)=std::numeric_limits<float>::max();
+    bool domain=false;
+    try{forward(m,1,1,logits);}catch(const std::domain_error&){domain=true;}
+    require(domain,"finite classifier input whose score overflows must fail closed");
+    require(logits.data==beforeLogits&&m.caches[0].valid_tokens==1,"nonfinite logits must not partially publish or advance");
+    require(row(m.caches[0].key_cache,0)==k0&&row(m.caches[0].value_cache,0)==v0,"failed score retains prior prefix");
+    m.classifier(2,0)=0;m.classifier(2,1)=0;
+    forward(m,1,1,logits);
+    require(m.caches[0].valid_tokens==2,"retry succeeds after score overflow");
+}
+void verify_invalid_and_restart(const Tensor& inp, const TransformerBlockWeights& w) {
+    KVCache cache(S,2*HD);
+    auto x=slice(inp,0,1);
+    rejects([&]{block(x,1,w,cache,2);},"uninitialized cache gap");
+    auto pre=slice(inp,0,2);block(pre,0,w,cache,2);
+    auto fresh=slice(inp,2,1);rejects([&]{block(fresh,3,w,cache,2);},"cache append gap");
+    rejects([&]{block(fresh,1,w,cache,2);},"cache backward non-restart");
+    rejects([&]{block(fresh,S,w,cache,2);},"position exceeds capacity");
+    rejects([&]{block(fresh,std::numeric_limits<std::size_t>::max(),w,cache,2);},"absolute position overflow");
+    KVCache wrong(S,D);
+    rejects([&]{block(fresh,0,w,wrong,2);},"incorrect KV cache width");
+    rejects([&]{transformer_block(fresh,0,w,cache,0,2);},"zero query heads");
+    rejects([&]{transformer_block(fresh,0,w,cache,NH,3);},"nondividing KV-head count");
+    auto malformed=w;malformed.w_k=Tensor(D,3);
+    rejects([&]{block(fresh,0,malformed,cache,2);},"bad K projection shape");
+    // Restart at pos=0 on a reused cache, then append: previous sequence must be irrelevant.
+    auto restart=slice(inp,0,1);block(restart,0,w,cache,2);
+    auto xnext=slice(inp,1,2);block(xnext,1,w,cache,2);
+    auto ref=reference(inp,w,2);
+    for(std::size_t i=0;i<2;++i)for(std::size_t j=0;j<D;++j)
+        near(xnext(i,j),ref.out[1+i][j],"restart then append");
+}
+#endif
+void verify_logits(std::size_t kv_heads, bool untied=false) {
+    LLaMAModel m;
+    m.config={static_cast<int>(D),static_cast<int>(H),1,static_cast<int>(NH),
+              static_cast<int>(kv_heads),6,static_cast<int>(S)};
+    m.layers.push_back(weights(kv_heads));m.caches.emplace_back(S,kv_heads*HD);
+    m.token_embedding_table=filled(6,D,21,0.6f);
+#ifndef MINI_LLAMA_QA_BASELINE
+    if(untied)m.classifier=filled(6,D,29,0.7f);
+#else
+    (void)untied;
+#endif
+    m.final_norm_w=Tensor(1,D);
+    std::fill(m.final_norm_w.data.begin(),m.final_norm_w.data.end(),1.0f);
+    constexpr int ids[]={1,3,4,0,2};
+    Tensor inp(5,D);
+    for(std::size_t i=0;i<5;++i)for(std::size_t j=0;j<D;++j)
+        inp(i,j)=m.token_embedding_table(ids[i],j);
+    auto ref=reference(inp,m.layers[0],kv_heads);
+    Tensor logits(1,6);
+    for(std::size_t pos=0;pos<5;++pos) {
+        forward(m,ids[pos],pos,logits);
+        auto normed=norm(ref.out[pos],m.final_norm_w);
+        for(std::size_t t=0;t<6;++t) {
+            const Tensor* projection=&m.token_embedding_table;
+#ifndef MINI_LLAMA_QA_BASELINE
+            if(untied)projection=&m.classifier;
+#endif
+            double want=0;for(std::size_t j=0;j<D;++j)want+=normed[j]*(*projection)(t,j);
+            near(logits(0,t),want,untied?"forward untied logits":"forward tied logits");
+        }
+    }
+#ifndef MINI_LLAMA_QA_BASELINE
+    rejects([&]{forward(m,-1,0,logits);},"negative token");
+    rejects([&]{forward(m,6,0,logits);},"token outside vocabulary");
+    rejects([&]{forward(m,1,S,logits);},"forward context overflow");
+    Tensor bad_logits(1,5);
+    rejects([&]{forward(m,1,0,bad_logits);},"logits shape mismatch");
+    if(untied) {
+        auto good=m.classifier;m.classifier=Tensor(1,D);
+        rejects([&]{forward(m,1,0,logits);},"untied classifier shape mismatch");
+        m.classifier=std::move(good);
+    }
+    auto validBefore=m.caches[0].valid_tokens;
+    auto keysBefore=m.caches[0].key_cache.data;
+    auto valuesBefore=m.caches[0].value_cache.data;
+    m.config.n_layers=2;m.layers.push_back(weights(kv_heads));m.caches.emplace_back(S,kv_heads*HD);
+    m.layers[1].w_v=Tensor(D,kv_heads*HD-1);
+    rejects([&]{forward(m,1,0,logits);},"later layer malformed V must fail before first-layer cache write");
+    require(m.caches[0].valid_tokens==validBefore &&
+            m.caches[0].key_cache.data==keysBefore && m.caches[0].value_cache.data==valuesBefore,
+            "forward shape prevalidation must preserve first cache on later invalid layer");
+    // Correct the later shape, establish a valid prefix, then inject a numerical
+    // fault after early layers advance. Markers must roll back all layers.
+    m.layers[1]=weights(kv_heads);
+    forward(m,ids[0],0,logits);
+    require(m.caches[0].valid_tokens==1 && m.caches[1].valid_tokens==1,"two-layer initial prefix");
+    auto goodModel=m;
+    auto goodWeight=m.layers[1].ffn_norm_w(0,0);
+    m.layers[1].ffn_norm_w(0,0)=std::numeric_limits<float>::quiet_NaN();
+    rejects([&]{forward(m,ids[1],1,logits);},"late-layer nonfinite numerical failure");
+    for(std::size_t layer=0;layer<2;++layer){
+        require(m.caches[layer].valid_tokens==1,"late numerical failure advances no layer marker");
+        for(std::size_t j=0;j<kv_heads*HD;++j) {
+            near(m.caches[layer].key_cache(0,j),goodModel.caches[layer].key_cache(0,j),"rollback keeps prior K prefix");
+            near(m.caches[layer].value_cache(0,j),goodModel.caches[layer].value_cache(0,j),"rollback keeps prior V prefix");
+        }
+    }
+    m.layers[1].ffn_norm_w(0,0)=goodWeight;
+    Tensor goodLogits(1,6);forward(m,ids[1],1,logits);forward(goodModel,ids[1],1,goodLogits);
+    for(std::size_t j=0;j<6;++j)near(logits(0,j),goodLogits(0,j),"retry after numerical rollback matches clean run");
+#endif
+}
+}
+int main() {
+    try {
+        auto inp=filled(5,D,5,0.9f);
+#ifdef MINI_LLAMA_QA_BASELINE
+        auto w=weights(NH);
+        verify_partition(inp,w,NH,{1,1,1,1,1});
+        verify_partition(inp,w,NH,{5});
+        verify_logits(NH);
+        std::cout<<"BASELINE sequential, start-0 batch, and logits match reference\n";
+        // Genuine known fault: this must be recorded as a failing baseline test,
+        // not hidden behind a lucky softmax or cache shape.
+        verify_partition(inp,w,NH,{2,3});
+#else
+        for(std::size_t kv_heads:{NH,std::size_t{2},std::size_t{1}}) {
+            auto w=weights(kv_heads);
+            verify_partition(inp,w,kv_heads,{1,1,1,1,1});
+            verify_partition(inp,w,kv_heads,{5});
+            verify_partition(inp,w,kv_heads,{2,3});
+            verify_partition(inp,w,kv_heads,{1,2,2});
+            verify_prefix(inp,w,kv_heads);
+            verify_logits(kv_heads);
+            verify_logits(kv_heads,true);
+        }
+        verify_attention_offset();
+        verify_logit_transaction();
+        auto w=weights(2);verify_group_equivalence(inp,w);
+        verify_invalid_and_restart(inp,w);
+#endif
+        std::cout<<"inference reference/regressions PASS\n";
+        return 0;
+    } catch(const std::exception& e) {
+        std::cerr<<"inference regression FAIL: "<<e.what()<<"\n";return 1;
+    }
+}

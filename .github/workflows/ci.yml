@@ -1,0 +1,57 @@
+name: CI
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, Release]
+    env:
+      GIT_LFS_SKIP_SMUDGE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: |
+            include
+            src
+            tests
+            docs
+            cmake
+            benchmarks
+      - name: Toolchain
+        run: |
+          cmake --version
+          c++ --version
+          python3 --version
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DBUILD_TESTING=ON -DMINI_LLAMA_BUILD_BENCHMARKS=ON
+      - name: Build
+        run: cmake --build build --parallel 2
+      - name: Test tiny repository fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/mini-llama-ctest.log"
+          ctest --test-dir build --output-on-failure --no-tests=error 2>&1 | tee "$log"
+          if grep -Eq '\*\*\*Not Run|\(Skipped\)|\(Disabled\)' "$log"; then
+            echo 'Required regression tests must not be skipped' >&2
+            exit 1
+          fi
+      - name: Installed executable smoke
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/mini-llama-install"
+          "$RUNNER_TEMP/mini-llama-install/bin/mini_llama" --version

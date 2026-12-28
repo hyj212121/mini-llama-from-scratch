@@ -1,25 +1,114 @@
-# 指定 CMake 的最低版本要求（保证兼容性）
 cmake_minimum_required(VERSION 3.20)
+project(mini_llama VERSION 0.1.0 LANGUAGES CXX)
 
-# 定义我们的工程名字，这里叫 mini_llama (CXX 代表 C++)
-project(mini_llama CXX)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+include(CTest)
 
-# 设置 C++ 标准为 C++20（现代 C++ 的坚实基石，Ranges 特性完美支持）
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+option(MINI_LLAMA_BUILD_BENCHMARKS "Build the CPU operator microbenchmark" OFF)
+option(MINI_LLAMA_ENABLE_SANITIZERS "Enable address and undefined-behavior sanitizers for local tests" OFF)
 
-# 4. 告诉编译器：这个可执行文件由哪些 .cpp 组成！
-# （编译时，CMake 会分别把它们编译成 main.obj, ops.obj, model.obj，最后粘在一起）
-add_executable(mini_llama
-    main.cpp
+if(MINI_LLAMA_ENABLE_SANITIZERS AND
+   NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    message(FATAL_ERROR "MINI_LLAMA_ENABLE_SANITIZERS requires GCC or Clang")
+endif()
+
+function(mini_llama_configure_target target)
+    set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive-)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    if(MINI_LLAMA_ENABLE_SANITIZERS)
+        target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        get_target_property(kind ${target} TYPE)
+        if(NOT kind STREQUAL "STATIC_LIBRARY")
+            target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+        endif()
+    endif()
+endfunction()
+
+# Reusable CPU inference library. The original executable remains a thin client.
+add_library(mini_llama_core STATIC
     src/model.cpp
     src/ops.cpp
     src/loader.cpp
     src/tokenizer.cpp
-    include/loader.h
-    include/tokenizer.h
 )
+add_library(mini_llama::core ALIAS mini_llama_core)
+set_target_properties(mini_llama_core PROPERTIES
+    EXPORT_NAME core
+    POSITION_INDEPENDENT_CODE ON
+)
+target_compile_features(mini_llama_core PUBLIC cxx_std_20)
+target_include_directories(mini_llama_core PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/mini_llama>"
+)
+mini_llama_configure_target(mini_llama_core)
 
-# 5. 告诉编译器：头文件去哪找！
-# （遇到 #include "tensor.h" 时，顺便去 include/ 目录里搜寻）
-target_include_directories(mini_llama PRIVATE include)
+add_executable(mini_llama main.cpp)
+target_link_libraries(mini_llama PRIVATE mini_llama::core)
+target_compile_definitions(mini_llama PRIVATE MINI_LLAMA_VERSION="${PROJECT_VERSION}")
+mini_llama_configure_target(mini_llama)
+
+if(BUILD_TESTING)
+    add_executable(mini_llama_test_ops tests/test_ops.cpp)
+    target_link_libraries(mini_llama_test_ops PRIVATE mini_llama::core)
+    mini_llama_configure_target(mini_llama_test_ops)
+    add_test(NAME ops COMMAND mini_llama_test_ops)
+
+    add_executable(mini_llama_test_inference tests/test_inference.cpp)
+    target_link_libraries(mini_llama_test_inference PRIVATE mini_llama::core)
+    mini_llama_configure_target(mini_llama_test_inference)
+    add_test(NAME inference COMMAND mini_llama_test_inference)
+
+    add_executable(mini_llama_test_checkpoint tests/test_checkpoint.cpp)
+    target_link_libraries(mini_llama_test_checkpoint PRIVATE mini_llama::core)
+    mini_llama_configure_target(mini_llama_test_checkpoint)
+    add_test(NAME checkpoint COMMAND mini_llama_test_checkpoint)
+
+    add_test(NAME cli_help COMMAND mini_llama --help)
+    add_test(NAME cli_version COMMAND mini_llama --version)
+    # Python is a test-only prerequisite, never a runtime dependency.
+    find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME cli_smoke
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli_smoke.py"
+            --exe "$<TARGET_FILE:mini_llama>")
+    set_tests_properties(ops inference checkpoint cli_help cli_version cli_smoke
+        PROPERTIES TIMEOUT 120)
+endif()
+
+if(MINI_LLAMA_BUILD_BENCHMARKS)
+    add_executable(mini_llama_bench_ops benchmarks/bench_ops.cpp)
+    target_link_libraries(mini_llama_bench_ops PRIVATE mini_llama::core)
+    mini_llama_configure_target(mini_llama_bench_ops)
+endif()
+
+# Allow consumers to find_package(mini_llama CONFIG REQUIRED) and link
+# mini_llama::core without depending on the command-line executable.
+install(TARGETS mini_llama_core EXPORT mini_llamaTargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(TARGETS mini_llama RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(DIRECTORY include/
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/mini_llama"
+    FILES_MATCHING PATTERN "*.h")
+install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/mini_llama")
+install(EXPORT mini_llamaTargets
+    FILE mini_llamaTargets.cmake
+    NAMESPACE mini_llama::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/mini_llama")
+configure_package_config_file(
+    cmake/mini_llamaConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/mini_llamaConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/mini_llama")
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/mini_llamaConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}" COMPATIBILITY SameMinorVersion)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/mini_llamaConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/mini_llamaConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/mini_llama")

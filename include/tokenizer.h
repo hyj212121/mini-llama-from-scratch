@@ -1,28 +1,44 @@
 #pragma once
-#include <string>
-#include <vector>
-#include <unordered_map>
 
-/**
- * @brief LLaMA BPE 分词器
- * 负责在人类字符串与大模型数字 Token ID 之间进行双向互译 (Encode / Decode)
- */
+#include <array>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// The legacy llama2.c tokenizer.bin layout, not a general SentencePiece
+// processor. Text is matched by UTF-8 code point, then by explicit byte
+// fallback pieces, with deterministic score-ranked adjacent BPE merges.
 class Tokenizer {
 public:
-    int vocab_size;                                   // 词表总容量 (默认 32000)
-    int max_token_length;                             // 最长单个 Token 的字符数
-    std::vector<std::string> vocab;                   // ID -> 单词文本 (解码专用)
-    std::vector<float> vocab_scores;                  // 每个词元的 BPE 优先级打分
-    std::unordered_map<std::string, int> token_to_id; // 单词文本 -> ID (编码快速查找专用)
+    int vocab_size = 0;
+    int max_token_length = 0; // maximum piece length in bytes
+    std::vector<std::string> vocab;
+    std::vector<float> vocab_scores;
+    std::unordered_map<std::string, int> token_to_id;
 
-    Tokenizer() : vocab_size(0), max_token_length(0) {}
+    Tokenizer() { byte_token_ids_.fill(-1); }
 
-    // 从二进制 tokenizer.bin 加载词典
+    // Exact record count; transactional failure returns false. Reserved
+    // IDs 0, 1 and 2 are not ordinary encoding candidates.
     bool load(const std::string& tokenizer_path, int vocab_size = 32000);
 
-    // 将 Token ID 解码为对应的文本字符串
+    // BOS/EOS and invalid IDs decode to an empty string. Byte fallback
+    // pieces decode to their raw single byte (including NUL).
     std::string decode(int token_id) const;
 
-    // 将输入的文本字符串按 BPE 贪心合并规则编码为 Token ID 数组
+    // Legacy dummy-prefix decoding: strip one leading ASCII space from an
+    // ordinary piece immediately following BOS (ID 1).
+    std::string decode(int token_id, int previous_token_id) const;
+
+    // Existing API encodes without adding a space or BOS/EOS. Throws
+    // std::runtime_error if a nonempty input is not representable or the
+    // tokenizer was not loaded.
     std::vector<int> encode(const std::string& text) const;
+
+    // Opt-in legacy dummy prefix for nonempty text; requires a space piece.
+    // BOS/EOS remain the caller's responsibility.
+    std::vector<int> encode(const std::string& text, bool add_dummy_prefix) const;
+
+private:
+    std::array<int, 256> byte_token_ids_;
 };

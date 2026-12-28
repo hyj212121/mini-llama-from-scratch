@@ -1,121 +1,174 @@
 #include "loader.h"
 #include "ops.h"
-#include <fstream>
+#include "binary_io.h"
+
+#include <algorithm>
+#include <array>
 #include <iostream>
-#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
 
 namespace {
 
-/**
- * @brief 直接从二进制流中按原样吸入连续的一维/二维数据填充 Tensor
- */
-void read_raw_tensor(std::ifstream& file, Tensor& t) {
-    file.read(reinterpret_cast<char*>(t.data.data()), t.data.size() * sizeof(float));
+using mini_llama_detail::BinaryReader;
+using mini_llama_detail::U64;
+using mini_llama_detail::checked_add;
+using mini_llama_detail::checked_mul;
+using mini_llama_detail::host_size;
+constexpr U64 header_bytes = 7 * 4;
+
+static_assert(std::numeric_limits<int>::max() >= std::numeric_limits<std::int32_t>::max());
+static_assert(std::is_nothrow_move_assignable_v<LLaMAModel>,
+              "transactional loader requires nonthrowing model move assignment");
+
+struct Layout {
+    Config config{};
+    bool tied = true;
+    bool has_rope = false;
+    std::size_t kv_dim = 0;
+    U64 rope_floats = 0;
+};
+
+Layout verify_layout(BinaryReader& file, std::size_t max_model_bytes) {
+    if (file.size() < header_bytes)
+        throw std::runtime_error("truncated 28-byte legacy checkpoint header");
+    Layout layout;
+    Config& p = layout.config;
+    p.dim = file.i32();
+    if (p.dim == 0x46554747 || p.dim == 0x616b3432)
+        throw std::runtime_error("unsupported checkpoint format; expected legacy/v0 float32, not GGUF or versioned llama2.c");
+    p.hidden_dim = file.i32();
+    p.n_layers = file.i32();
+    p.n_heads = file.i32();
+    p.n_kv_heads = file.i32();
+    const std::int32_t raw_vocab = file.i32();
+    p.seq_len = file.i32();
+
+    if (raw_vocab == std::numeric_limits<std::int32_t>::min() || raw_vocab == 0)
+        throw std::runtime_error("invalid legacy vocabulary size");
+    layout.tied = raw_vocab > 0;
+    p.vocab_size = layout.tied ? raw_vocab : -raw_vocab;
+    if (p.dim <= 0 || p.hidden_dim <= 0 || p.n_layers <= 0 || p.seq_len <= 0 ||
+        p.vocab_size < 3 || p.n_heads <= 0 || p.n_kv_heads <= 0 ||
+        p.dim % p.n_heads != 0 || p.n_heads % p.n_kv_heads != 0 ||
+        (p.dim / p.n_heads) % 2 != 0)
+        throw std::runtime_error("invalid legacy dimensions or attention head configuration");
+
+    const U64 d = p.dim, h = p.hidden_dim, layers = p.n_layers, seq = p.seq_len;
+    const U64 head_dim = p.dim / p.n_heads;
+    const U64 kv = checked_mul(head_dim, p.n_kv_heads);
+    layout.kv_dim = host_size(kv);
+    const U64 embedding = checked_mul(p.vocab_size, d);
+    const U64 square = checked_mul(d, d);
+    const U64 kv_projection = checked_mul(d, kv);
+    const U64 ffn = checked_mul(d, h);
+    // Two norms, two d×d projections, two d×kv projections and three
+    // d×h or h×d matrices per layer. On-disk matrices are output-major.
+    U64 per_layer = checked_add(checked_mul(2, d), checked_mul(2, square));
+    per_layer = checked_add(per_layer, checked_mul(2, kv_projection));
+    per_layer = checked_add(per_layer, checked_mul(3, ffn));
+    const U64 core_floats = checked_add(checked_add(embedding, checked_mul(layers, per_layer)), d);
+    const U64 core_bytes = checked_add(header_bytes, checked_mul(core_floats, 4));
+    // Two obsolete tables, each seq_len * head_dim/2 values.
+    layout.rope_floats = checked_mul(seq, head_dim);
+    U64 full_bytes = checked_add(core_bytes, checked_mul(layout.rope_floats, 4));
+    if (!layout.tied)
+        full_bytes = checked_add(full_bytes, checked_mul(embedding, 4));
+    if (file.size() == full_bytes) {
+        layout.has_rope = true;
+    } else if (layout.tied && file.size() == core_bytes) {
+        layout.has_rope = false;
+    } else {
+        throw std::runtime_error("checkpoint size does not match supported legacy/v0 layout");
+    }
+
+    const U64 weights = checked_add(core_floats, layout.tied ? 0 : embedding);
+    const U64 cache = checked_mul(checked_mul(checked_mul(2, layers), seq), kv);
+    const U64 temporary = std::max({square, kv_projection, ffn});
+    const U64 records = checked_mul(layers, sizeof(TransformerBlockWeights) + sizeof(KVCache));
+    const U64 floats = checked_add(checked_add(weights, cache), temporary);
+    const U64 estimate = checked_add(checked_mul(floats, 4), records);
+    if (max_model_bytes == 0 || estimate > max_model_bytes)
+        throw std::runtime_error("checkpoint requires more than the configured model memory budget");
+    (void)host_size(estimate);
+    return layout;
 }
 
-/**
- * @brief 从文件按 PyTorch 原始规格 [file_rows, file_cols] 读取矩阵，
- *        并统一调用你刚才升级的高性能 16x16 分块 transpose 算子就地转置为 [file_cols, file_rows]！
- */
-void read_and_transpose(std::ifstream& file, size_t file_rows, size_t file_cols, Tensor& out) {
+void read_tensor(BinaryReader& file, Tensor& tensor) {
+    file.floats(tensor.data.data(), tensor.data.size());
+}
+
+void read_matrix(BinaryReader& file, std::size_t file_rows, std::size_t file_cols, Tensor& out) {
     Tensor raw(file_rows, file_cols);
-    read_raw_tensor(file, raw);
+    read_tensor(file, raw);
     out = Tensor(file_cols, file_rows);
-    transpose(raw, out); // 统一复用升级版高速转置算子！
+    transpose(raw, out);
+}
+
+void discard_rope(BinaryReader& file, U64 count) {
+    // The engine recomputes standard RoPE. Validate and discard the old
+    // tables in small blocks instead of allocating another large array.
+    std::array<float, 1024> buffer{};
+    while (count != 0) {
+        const auto take = static_cast<std::size_t>(std::min<U64>(count, buffer.size()));
+        file.floats(buffer.data(), take);
+        count -= take;
+    }
 }
 
 } // namespace
 
 bool load_model(const std::string& checkpoint_path, LLaMAModel& model) {
-    std::ifstream file(checkpoint_path, std::ios::binary);
-    if (!file.is_open()) {
-        std::cerr << "无法打开文件: " << checkpoint_path << std::endl;
+    return load_model(checkpoint_path, model, kDefaultModelMemoryBytes);
+}
+
+bool load_model(const std::string& checkpoint_path, LLaMAModel& model,
+                std::size_t max_model_bytes) {
+    try {
+        BinaryReader file(checkpoint_path);
+        const auto layout = verify_layout(file, max_model_bytes);
+        LLaMAModel result{};
+        result.config = layout.config;
+        const auto& p = result.config;
+        const std::size_t d = p.dim, h = p.hidden_dim, kv = layout.kv_dim;
+        result.token_embedding_table = Tensor(p.vocab_size, d);
+        read_tensor(file, result.token_embedding_table);
+        result.layers.resize(p.n_layers);
+
+        for (auto& layer : result.layers) {
+            layer.attn_norm_w = Tensor(1, d);
+            read_tensor(file, layer.attn_norm_w);
+        }
+        for (auto& layer : result.layers) read_matrix(file, d, d, layer.w_q);
+        for (auto& layer : result.layers) read_matrix(file, kv, d, layer.w_k);
+        for (auto& layer : result.layers) read_matrix(file, kv, d, layer.w_v);
+        for (auto& layer : result.layers) read_matrix(file, d, d, layer.w_o);
+        for (auto& layer : result.layers) {
+            layer.ffn_norm_w = Tensor(1, d);
+            read_tensor(file, layer.ffn_norm_w);
+        }
+        for (auto& layer : result.layers) read_matrix(file, h, d, layer.w_gate);
+        for (auto& layer : result.layers) read_matrix(file, d, h, layer.w_down);
+        for (auto& layer : result.layers) read_matrix(file, h, d, layer.w_up);
+
+        result.final_norm_w = Tensor(1, d);
+        read_tensor(file, result.final_norm_w);
+        if (layout.has_rope) discard_rope(file, layout.rope_floats);
+        if (!layout.tied) {
+            result.classifier = Tensor(p.vocab_size, d);
+            read_tensor(file, result.classifier);
+        }
+        file.finish();
+
+        result.caches.reserve(p.n_layers);
+        for (int i = 0; i < p.n_layers; ++i)
+            result.caches.emplace_back(p.seq_len, kv);
+        model = std::move(result);
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "[model loader] " << error.what() << '\n';
         return false;
     }
-    file.read(reinterpret_cast<char*>(&model.config), sizeof(Config));
-    model.config.vocab_size = std::abs(model.config.vocab_size);
-
-    std::cout << "--- [LLaMA 规格解析成功] ---" << std::endl;
-    std::cout << "dim: " << model.config.dim << std::endl;
-    std::cout << "layers: " << model.config.n_layers << std::endl;
-    std::cout << "vocab_size: " << model.config.vocab_size << std::endl;
-
-    // 1. 开辟词嵌入大字典：[32000, 288]
-    model.token_embedding_table = Tensor(model.config.vocab_size, model.config.dim);
-
-    // 2. 开辟出关 Final RMSNorm 缩放系数：[1, 288]
-    model.final_norm_w = Tensor(1, model.config.dim);
-
-    // 3. 将 6 层 Transformer 权重的 vector 容器大小调整为 6
-    model.layers.resize(model.config.n_layers);
-
-    // 4. 为 6 层分别初始化独立的 KV-Cache 记忆池（每层支持记 256 个词）
-    model.caches.clear();
-    for (int l = 0; l < model.config.n_layers; l++) {
-        model.caches.emplace_back(model.config.seq_len, model.config.dim);
-    }
-
-    // -------------------------------------------------------------
-    // 5. 按照二进制排布灌入权重
-    // -------------------------------------------------------------
-    // (1) 词嵌入字典 [vocab_size, dim]
-    read_raw_tensor(file, model.token_embedding_table);
-
-    // (2) 6 层的 Attention RMSNorm 缩放系数 [1, dim]
-    for (size_t l = 0; l < model.config.n_layers; l++) {
-        model.layers[l].attn_norm_w = Tensor(1, model.config.dim);
-        read_raw_tensor(file, model.layers[l].attn_norm_w);
-    }
-
-    // (3) 6 层的 Wq 投影矩阵（通过高性能 transpose 转置为 [dim, dim]）
-    for (size_t l = 0; l < model.config.n_layers; l++) {
-        read_and_transpose(file, model.config.dim, model.config.dim, model.layers[l].w_q);
-    }
-
-    // (4) 6 层的 Wk 投影矩阵
-    for (size_t l = 0; l < model.config.n_layers; l++) {
-        read_and_transpose(file, model.config.dim, model.config.dim, model.layers[l].w_k);
-    }
-
-    // (5) 6 层的 Wv 投影矩阵
-    for (size_t l = 0; l < model.config.n_layers; l++) {
-        read_and_transpose(file, model.config.dim, model.config.dim, model.layers[l].w_v);
-    }
-
-    // (6) 6 层的 Wo 投影矩阵
-    for (size_t l = 0; l < model.config.n_layers; l++) {
-        read_and_transpose(file, model.config.dim, model.config.dim, model.layers[l].w_o);
-    }
-
-    // (7) 6 层的 FFN RMSNorm 缩放系数 [1, dim]
-    for (size_t l = 0; l < model.config.n_layers; l++) {
-        model.layers[l].ffn_norm_w = Tensor(1, model.config.dim);
-        read_raw_tensor(file, model.layers[l].ffn_norm_w);
-    }
-
-    // (8) 6 层的 W_gate (w1) 矩阵（文件为 [hidden_dim, dim] -> 转置为 [dim, hidden_dim]）
-    for (size_t l = 0; l < model.config.n_layers; l++) {
-        read_and_transpose(file, model.config.hidden_dim, model.config.dim, model.layers[l].w_gate);
-    }
-
-    // (9) 6 层的 W_down (w2) 矩阵（文件为 [dim, hidden_dim] -> 转置为 [hidden_dim, dim]）
-    for (size_t l = 0; l < model.config.n_layers; l++) {
-        read_and_transpose(file, model.config.dim, model.config.hidden_dim, model.layers[l].w_down);
-    }
-
-    // (10) 6 层的 W_up (w3) 矩阵（文件为 [hidden_dim, dim] -> 转置为 [dim, hidden_dim]）
-    for (size_t l = 0; l < model.config.n_layers; l++) {
-        read_and_transpose(file, model.config.hidden_dim, model.config.dim, model.layers[l].w_up);
-    }
-
-    // (11) 最后一关的 Final RMSNorm 缩放系数 [1, dim]
-    read_raw_tensor(file, model.final_norm_w);
-
-    if (file.fail()) {
-        std::cerr << "[错误] 读取权重数据异常，文件可能不完整！" << std::endl;
-        return false;
-    }
-
-    std::cout << "[成功] 15,204,000 个浮点权重已全部精准注入内存（全量复用高性能分块转置）！" << std::endl;
-    return true;
 }

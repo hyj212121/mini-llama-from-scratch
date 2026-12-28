@@ -1,13 +1,28 @@
-# 忽略构建产物与临时编译文件夹（极其重要，绝不上云）
+# Build outputs and compiler intermediates
 build/
 bin/
 *.exe
 *.obj
 *.o
 
-# 忽略编辑器配置
+# Editor settings
 .vscode/
 .idea/
 
-# 忽略大型模型权重与词表二进制文件
+# Local checkpoint and tokenizer binaries
 *.bin
+
+# Local build and test outputs
+build-*/
+cmake-build-*/
+install-local/
+Testing/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.a
+*.lib
+__pycache__/
+*.py[cod]
+.pytest_cache/

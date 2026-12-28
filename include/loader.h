@@ -1,13 +1,18 @@
 #pragma once
 #include "model.h"
+#include <cstddef>
 #include <string>
 
-/**
- * @brief 从指定二进制权重文件 (如 stories15M.bin) 加载模型配置与全部权重
- * 
- * @param checkpoint_path 二进制权重文件路径
- * @param model 输出的模型对象，将被填满配置、权重和初始化的 KV-Cache
- * @return true 加载成功
- * @return false 文件不存在或读取校验失败
- */
+inline constexpr std::size_t kDefaultModelMemoryBytes = 1024ULL * 1024 * 1024;
+
+// Loads little-endian llama2.c legacy/v0 float32 weights. Tied classifiers
+// may omit the obsolete RoPE tables (the original compact mini format);
+// untied classifiers require the complete legacy layout.
+// Failure leaves the supplied model unchanged.
 bool load_model(const std::string& checkpoint_path, LLaMAModel& model);
+
+// Limits estimated allocations for the new model, KV caches, container
+// records and largest temporary transpose. Not a process-wide RAM limit:
+// e.g. the previous model remains resident until a reload succeeds.
+bool load_model(const std::string& checkpoint_path, LLaMAModel& model,
+                std::size_t max_model_bytes);

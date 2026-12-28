@@ -4,36 +4,43 @@
 #include <cstddef>
 
 /**
- * @file ops.h
- * @brief Transformer 底层 9 大核心数学算子声明
+ * CPU operators for the transformer.
+ * Callers preallocate output tensors; shape and storage are checked in all builds.
  */
 
-// 1. 标准矩阵乘法：C = A * B，要求 A.cols == B.rows
+// C = A * B; [M,K] * [K,N] -> [M,N]. Zero inner dimension gives a zero matrix.
 void matmul(const Tensor& a, const Tensor& b, Tensor& c);
 
-// 2. 矩阵转置：k_T(j, i) = k(i, j)，将行与列对调
+// Transpose (supports in-place transposition of square matrices).
 void transpose(const Tensor& k, Tensor& k_T);
 
-// 3. 行归一化指数函数 (Softmax)：数值稳定版（先减行最大值防溢出，再指数求和归一）
+// Stable row-wise softmax. Allows -Inf masks; each nonempty row must contain a
+// finite value. NaN, +Inf, and rows with no finite value are outside the domain.
 void softmax(Tensor& x);
 
-// 4. 注意力核心算子 (Scaled Dot-Product Attention)：
-// 计算 Attention(Q, K, V) = Softmax(Q * K^T / sqrt(d)) * V
+// Legacy interface: a single query corresponds to the last key; multiple queries start at position 0.
 void attention(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& output);
 
-// 5. 均方根层归一化 (RMSNorm)：LLaMA 核心加速算子，相比 LayerNorm 去掉了均值平移中心化
+// Explicit causal attention: query row i corresponds to absolute key position query_offset + i.
+// Requires query_offset + q.rows <= k.rows; future keys/values do not enter dot products or weights.
+void attention(const Tensor& q, const Tensor& k, const Tensor& v,
+               Tensor& output, std::size_t query_offset);
+
+// RMSNorm: output = x / sqrt(mean(x^2) + eps) * w。
+// w has shape [1,x.cols]; eps is finite and nonnegative, the denominator must be nonzero,
+// and output may be the same tensor as x.
 void rmsnorm(const Tensor& x, const Tensor& w, Tensor& output, float eps = 1e-5f);
 
-// 6. SiLU (Swish-1) 激活函数：f(x) = x * sigmoid(x) = x / (1 + exp(-x))
+// SiLU (Swish-1), with an equivalent formula avoiding exponential overflow for negative inputs.
 void silu(Tensor& x);
 
-// 7. SwiGLU 门控前馈网络算子 (FFN)：
-// LLaMA 核心 FFN 架构：Output = (SiLU(x * W_gate) * (x * W_up)) * W_down
-void swiglu(const Tensor& x, const Tensor& w_gate, const Tensor& w_up, const Tensor& w_down, Tensor& output);
+// SwiGLU: (SiLU(x * W_gate) * (x * W_up)) * W_down (element-wise gating).
+void swiglu(const Tensor& x, const Tensor& w_gate, const Tensor& w_up,
+            const Tensor& w_down, Tensor& output);
 
-// 8. 旋转位置编码 (RoPE - Rotary Position Embedding)：
-// 将二维复平面旋转矩阵应用在特征维度相邻的两两元素对上，注入绝对与相对位置信息
-void rope(Tensor& x, size_t pos, float theta_base = 10000.0f);
+// RoPE: adjacent pairs (0,1), (2,3), ...; the feature width must be even.
+// Preserves the original weight layout. theta_base must be finite and positive; pos + row overflow is checked.
+void rope(Tensor& x, std::size_t pos, float theta_base = 10000.0f);
 
-// 9. 原地残差连接 (Residual Addition)：a = a + b
+// In-place residual addition a += b.
 void add(Tensor& a, const Tensor& b);

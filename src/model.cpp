@@ -1,186 +1,246 @@
 #include "model.h"
 #include "ops.h"
-#include <cassert>
-#include <cstddef>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
-/**
- * @brief 执行单层完整 Transformer 块计算（支持 KV-Cache 与多头机制）
- * 
- * 物理数据流向全景：
- * 
- *     输入 x [seq_len, dim]
- *          │
- *          ├─────────────────────────────────────────┐ (残差直通支路 1)
- *          ▼                                         │
- *       RMSNorm                                      │
- *          │                                         │
- *          ├─> 算 Q [seq_len, dim]                   │
- *          ├─> 算 K [seq_len, dim]                   │
- *          └─> 算 V [seq_len, dim]                   │
- *                 │                                  │
- *          [多头循环 for h = 0..n_heads]              │
- *                 ├─> 切片得 q_h, k_h, v_h           │
- *                 ├─> 旋转 RoPE (注入绝对位置编码)      │
- *                 ├─> 写入 KV-Cache 对应时间槽位       │
- *                 ├─> 从 Cache 提取历史全量 k_all, v_all│
- *                 ├─> Attention 计算得出 out_h        │
- *                 └─> 拼装回 attn_v                  │
- *                        │                           │
- *                        ▼                           │
- *                  Wo 投影 [seq_len, dim]             │
- *                        │                           │
- *                        ▼                           │
- *                Add (残差相加 1) ◄───────────────────┘
- *                        │
- *                        ├───────────────────────────┐ (残差直通支路 2)
- *                        ▼                           │
- *                     RMSNorm                        │
- *                        │                           │
- *                        ▼                           │
- *                  SwiGLU (FFN 分支)                  │
- *                        │                           │
- *                        ▼                           │
- *                Add (残差相加 2) ◄───────────────────┘
- *                        │
- *                        ▼
- *                      最终输出
- */
-void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w, KVCache& cache, size_t n_heads) {
-    // -------------------------------------------------------------
-    // 0. 哨兵断言安检：确保物理维度完全合法，绝不带病运行
-    // -------------------------------------------------------------
-    assert(x.cols == cache.key_cache.cols);      // 输入特征维度必须与 Cache 宽度完全一致
-    assert(x.cols % n_heads == 0);                // 隐藏层维度必须能被多头数量整除
-    assert(pos + x.rows <= cache.key_cache.rows); // 绝对防止上下文超限，不可越界写入
-    size_t head_dim = x.cols / n_heads;           // 计算单头维度
-    assert(head_dim % 2 == 0);                    // RoPE 旋转要求单头维度必须为偶数（两两配对）
-    
-    // -------------------------------------------------------------
-    // 1. Attention 分支前置归一化 (RMSNorm)
-    // -------------------------------------------------------------
+namespace {
+
+void require_shape(const Tensor& t, size_t rows, size_t cols, const char* name) {
+    if (t.rows != rows || t.cols != cols ||
+        (cols != 0 && rows > std::numeric_limits<size_t>::max() / cols) ||
+        t.data.size() != rows * cols) {
+        throw std::invalid_argument(std::string("Invalid tensor shape: ") + name);
+    }
+}
+
+struct HeadLayout {
+    size_t head_dim;
+    size_t kv_dim;
+    size_t queries_per_kv;
+};
+
+HeadLayout head_layout(size_t dim, size_t n_heads, size_t n_kv_heads) {
+    if (dim == 0 || n_heads == 0 || n_kv_heads == 0 ||
+        dim % n_heads != 0 || n_heads % n_kv_heads != 0) {
+        throw std::invalid_argument("Invalid hidden dimension or query/KV head counts");
+    }
+    const size_t head_dim = dim / n_heads;
+    if (head_dim % 2 != 0) {
+        throw std::invalid_argument("RoPE requires an even head dimension");
+    }
+    return {head_dim, head_dim * n_kv_heads, n_heads / n_kv_heads};
+}
+
+void validate_block(size_t rows, size_t dim, size_t pos,
+                    const TransformerBlockWeights& w, const KVCache& cache,
+                    const HeadLayout& layout) {
+    if (rows == 0 || w.w_gate.cols == 0) {
+        throw std::invalid_argument("Empty input or FFN hidden dimension");
+    }
+
+    require_shape(w.attn_norm_w, 1, dim, "attention norm");
+    require_shape(w.w_q, dim, dim, "Wq");
+    require_shape(w.w_k, dim, layout.kv_dim, "Wk");
+    require_shape(w.w_v, dim, layout.kv_dim, "Wv");
+    require_shape(w.w_o, dim, dim, "Wo");
+    require_shape(w.ffn_norm_w, 1, dim, "FFN norm");
+    const size_t hidden_dim = w.w_gate.cols;
+    require_shape(w.w_gate, dim, hidden_dim, "Wgate");
+    require_shape(w.w_up, dim, hidden_dim, "Wup");
+    require_shape(w.w_down, hidden_dim, dim, "Wdown");
+
+    const size_t capacity = cache.key_cache.rows;
+    require_shape(cache.key_cache, capacity, layout.kv_dim, "key cache");
+    require_shape(cache.value_cache, capacity, layout.kv_dim, "value cache");
+    // Use subtraction, not pos + rows, to avoid unsigned overflow.
+    if (pos > capacity || rows > capacity - pos) {
+        throw std::out_of_range("KV cache capacity exceeded");
+    }
+    if (cache.valid_tokens > capacity || (pos != 0 && pos != cache.valid_tokens)) {
+        throw std::invalid_argument("KV cache position must append to the valid prefix");
+    }
+}
+
+bool classifier_is_tied(const LLaMAModel& model) {
+    const auto& c = model.classifier;
+    return c.rows == 0 && c.cols == 0 && c.data.empty();
+}
+
+} // namespace
+
+void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w,
+                       KVCache& cache, size_t n_heads) {
+    transformer_block(x, pos, w, cache, n_heads, n_heads);
+}
+
+void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w,
+                       KVCache& cache, size_t n_heads, size_t n_kv_heads) {
+    if (n_kv_heads == 0) {
+        n_kv_heads = n_heads;
+    }
+    const auto layout = head_layout(x.cols, n_heads, n_kv_heads);
+    require_shape(x, x.rows, x.cols, "block input");
+    validate_block(x.rows, x.cols, pos, w, cache, layout);
+
+    const size_t head_dim = layout.head_dim;
+    const size_t total_len = pos + x.rows; // validated above
+
+    // 1. RMSNorm and query/key/value projection. K/V have the smaller GQA width.
     Tensor x_norm(x.rows, x.cols);
     rmsnorm(x, w.attn_norm_w, x_norm);
-
-    // -------------------------------------------------------------
-    // 2. 线性投影：计算当前输入词的 Q, K, V (行数为 x.rows)
-    // -------------------------------------------------------------
-    Tensor q(x.rows, w.w_q.cols), k(x.rows, w.w_k.cols), v(x.rows, w.w_v.cols);
+    Tensor q(x.rows, x.cols), k(x.rows, layout.kv_dim), v(x.rows, layout.kv_dim);
     matmul(x_norm, w.w_q, q);
     matmul(x_norm, w.w_k, k);
     matmul(x_norm, w.w_v, v);
 
-    // -------------------------------------------------------------
-    // 3. 多头自注意力计算 (Multi-Head Self-Attention with KV-Cache)
-    // -------------------------------------------------------------
-    Tensor attn_v(x.rows, x.cols); // 准备接收所有头拼装回去的总注意力输出
-    
-    for (size_t h = 0; h < n_heads; h++) {
-        // (1) 切片：切出当前头 h 对应的 q_h, k_h, v_h (尺寸为 [x.rows, head_dim])
-        Tensor q_h(x.rows, head_dim);
-        Tensor k_h(x.rows, head_dim);
-        Tensor v_h(x.rows, head_dim);
-        Tensor out_h(x.rows, head_dim);
+    // 2. Cache and attention. Rotate each new key once, and reuse its history
+    // for every query head in its group. No K/V replication in the cache.
+    Tensor attn_v(x.rows, x.cols);
+    Tensor q_h(x.rows, head_dim), k_h(x.rows, head_dim);
+    Tensor k_h_all(total_len, head_dim), v_h_all(total_len, head_dim);
+    Tensor out_h(x.rows, head_dim);
+    if (pos == 0) {
+        cache.reset(); // any overwritten old prefix is no longer valid
+    }
 
-        for (size_t i = 0; i < x.rows; i++) {
-            for (size_t j = 0; j < head_dim; j++) {
-                q_h(i, j) = q(i, h * head_dim + j);
-                k_h(i, j) = k(i, h * head_dim + j);
-                v_h(i, j) = v(i, h * head_dim + j);
+    for (size_t kv_h = 0; kv_h < n_kv_heads; ++kv_h) {
+        const size_t kv_offset = kv_h * head_dim;
+        for (size_t i = 0; i < x.rows; ++i) {
+            for (size_t j = 0; j < head_dim; ++j) {
+                k_h(i, j) = k(i, kv_offset + j);
             }
         }
-
-        // (2) 旋转位置编码：给新算出的 q_h 和 k_h 打上属于当前时间点 pos 的旋转烙印
-        rope(q_h, pos);
         rope(k_h, pos);
 
-        // (3) 存入 Cache：将旋转好的 k_h 和内容 v_h 写入本头对应的 KV-Cache 全局物理槽位
-        for (size_t i = 0; i < x.rows; i++) {
-            for (size_t j = 0; j < head_dim; j++) {
-                cache.key_cache(pos + i, h * head_dim + j)   = k_h(i, j);
-                cache.value_cache(pos + i, h * head_dim + j) = v_h(i, j);
+        for (size_t i = 0; i < x.rows; ++i) {
+            for (size_t j = 0; j < head_dim; ++j) {
+                cache.key_cache(pos + i, kv_offset + j) = k_h(i, j);
+                cache.value_cache(pos + i, kv_offset + j) = v(i, kv_offset + j);
             }
         }
 
-        // (4) 历史全集切片：从 KV-Cache 中捞出从第 0 行到第 (pos + x.rows - 1) 行的全部历史
-        size_t total_len = pos + x.rows;
-        Tensor k_h_all(total_len, head_dim);
-        Tensor v_h_all(total_len, head_dim);
-        for (size_t i = 0; i < total_len; i++) {
-            for (size_t j = 0; j < head_dim; j++) {
-                k_h_all(i, j) = cache.key_cache(i, h * head_dim + j);
-                v_h_all(i, j) = cache.value_cache(i, h * head_dim + j);
+        for (size_t i = 0; i < total_len; ++i) {
+            for (size_t j = 0; j < head_dim; ++j) {
+                k_h_all(i, j) = cache.key_cache(i, kv_offset + j);
+                v_h_all(i, j) = cache.value_cache(i, kv_offset + j);
             }
         }
 
-        // (5) 注意力打分：让当前的提问 q_h 去和整个历史 k_h_all、v_h_all 进行加权计算
-        attention(q_h, k_h_all, v_h_all, out_h);
-
-        // (6) 拼回大矩阵：把当前头算出的结果按列拼回 attn_v
-        for (size_t i = 0; i < x.rows; i++) {
-            for (size_t j = 0; j < head_dim; j++) {
-                attn_v(i, h * head_dim + j) = out_h(i, j);
+        const size_t first_q_head = kv_h * layout.queries_per_kv;
+        for (size_t group_idx = 0; group_idx < layout.queries_per_kv; ++group_idx) {
+            const size_t q_offset = (first_q_head + group_idx) * head_dim;
+            for (size_t i = 0; i < x.rows; ++i) {
+                for (size_t j = 0; j < head_dim; ++j) {
+                    q_h(i, j) = q(i, q_offset + j);
+                }
+            }
+            rope(q_h, pos);
+            // Query row i has absolute position pos+i, so keys > pos+i are
+            // future tokens even when this is a resumed multi-token chunk.
+            attention(q_h, k_h_all, v_h_all, out_h, pos);
+            for (size_t i = 0; i < x.rows; ++i) {
+                for (size_t j = 0; j < head_dim; ++j) {
+                    attn_v(i, q_offset + j) = out_h(i, j);
+                }
             }
         }
     }
 
-    // -------------------------------------------------------------
-    // 4. Output 融合投影与第一道残差连接
-    // -------------------------------------------------------------
-    Tensor attn_out(x.rows, w.w_o.cols);
-    matmul(attn_v, w.w_o, attn_out);
-    add(x, attn_out); // 原地相加残差：x = x + attn_out
-
-    // -------------------------------------------------------------
-    // 5. FFN (SwiGLU 门控前馈网络) 分支与第二道残差连接
-    // -------------------------------------------------------------
-    rmsnorm(x, w.ffn_norm_w, x_norm);
-    Tensor ffn_out(x.rows, w.w_down.cols);
+    // 3. Output projection, residual, RMSNorm, SwiGLU, and final residual.
+    // Keep x unchanged until the whole block succeeds; cache writes beyond
+    // valid_tokens remain logically invisible if a later operation fails.
+    Tensor updated(x.rows, x.cols);
+    matmul(attn_v, w.w_o, updated);
+    add(updated, x);
+    rmsnorm(updated, w.ffn_norm_w, x_norm);
+    Tensor ffn_out(x.rows, x.cols);
     swiglu(x_norm, w.w_gate, w.w_up, w.w_down, ffn_out);
-    add(x, ffn_out);  // 原地相加残差：x = x + ffn_out
+    add(updated, ffn_out);
+    x = std::move(updated);
+    cache.valid_tokens = total_len;
 }
 
-/**
- * @brief 执行整个 LLaMA 模型的单步前向传播（生成下一个词的得分 logits）
- * 
- * @param model    已加载权重与配置的完整模型结构体
- * @param token_id 当前输入的词 ID（0 ~ vocab_size - 1）
- * @param pos      当前词在整段序列中的绝对时间步位置（0 ~ max_seq_len - 1）
- * @param logits   输出张量，存储对词表中所有候选词的预测打分，尺寸为 [1, vocab_size]
- */
 void forward(LLaMAModel& model, int token_id, size_t pos, Tensor& logits) {
-    // -------------------------------------------------------------
-    // 1. 查表获取当前输入词的词向量 (Embedding Lookup)
-    //    从 [vocab_size, dim] 的词表中提取第 token_id 行，初始化隐状态 x [1, dim]
-    // -------------------------------------------------------------
-    Tensor x(1, model.config.dim);
-    for (int i = 0; i < model.config.dim; i++) {
-        x(0, i) = model.token_embedding_table(token_id, i);
+    const Config& c = model.config;
+    if (c.dim <= 0 || c.hidden_dim <= 0 || c.n_layers < 0 ||
+        c.n_heads <= 0 || c.n_kv_heads <= 0 || c.vocab_size <= 0 || c.seq_len <= 0) {
+        throw std::invalid_argument("Invalid model configuration");
     }
 
-    // -------------------------------------------------------------
-    // 2. 逐层穿越多层 Transformer 块 (Multi-Layer Transformer Backbone)
-    //    每个块内部包含：RMSNorm -> 自注意力与 KV-Cache -> 残差连接 -> RMSNorm -> SwiGLU -> 残差连接
-    // -------------------------------------------------------------
-    for (int i = 0; i < model.config.n_layers; i++) {
-        transformer_block(x, pos, model.layers[i], model.caches[i], model.config.n_heads);
+    const size_t dim = static_cast<size_t>(c.dim);
+    const size_t vocab = static_cast<size_t>(c.vocab_size);
+    const size_t layers = static_cast<size_t>(c.n_layers);
+    const size_t n_heads = static_cast<size_t>(c.n_heads);
+    const size_t n_kv_heads = static_cast<size_t>(c.n_kv_heads);
+    const size_t capacity = static_cast<size_t>(c.seq_len);
+    const auto layout = head_layout(dim, n_heads, n_kv_heads);
+
+    if (token_id < 0 || static_cast<size_t>(token_id) >= vocab) {
+        throw std::out_of_range("Token id outside vocabulary");
+    }
+    if (pos >= capacity) {
+        throw std::out_of_range("Position outside model context");
+    }
+    require_shape(model.token_embedding_table, vocab, dim, "embedding table");
+    require_shape(model.final_norm_w, 1, dim, "final norm");
+    require_shape(logits, 1, vocab, "logits");
+    if (!classifier_is_tied(model)) {
+        require_shape(model.classifier, vocab, dim, "classifier");
+    }
+    if (model.layers.size() != layers || model.caches.size() != layers) {
+        throw std::invalid_argument("Layer or KV cache count does not match configuration");
     }
 
-    // -------------------------------------------------------------
-    // 3. 最终层归一化 (Final RMSNorm)
-    //    对经历了所有层深层特征融合后的隐状态进行最终标准化
-    // -------------------------------------------------------------
-    rmsnorm(x, model.final_norm_w, x);
-
-    // -------------------------------------------------------------
-    // 4. 分类器打分投影 (LM Head / Classifier via Dot Product)
-    //    利用权重共享（Weight Tying），将最终特征向量 x [1, dim]
-    //    与词表中每一个候选词向量进行内积点乘，生成对下一个词的预测分数值 [1, vocab_size]
-    // -------------------------------------------------------------
-    for (int i = 0; i < model.config.vocab_size; i++) {
-        float score = 0.0f;
-        for (int j = 0; j < model.config.dim; j++) {
-            score += x(0, j) * model.token_embedding_table(i, j);
+    // Validate all layers before changing even the first cache.
+    for (size_t i = 0; i < layers; ++i) {
+        if (model.layers[i].w_gate.cols != static_cast<size_t>(c.hidden_dim) ||
+            model.caches[i].key_cache.rows != capacity) {
+            throw std::invalid_argument("FFN dimension or cache capacity does not match configuration");
         }
-        logits(0, i) = score;
+        validate_block(1, dim, pos, model.layers[i], model.caches[i], layout);
+    }
+
+    Tensor x(1, dim);
+    for (size_t j = 0; j < dim; ++j) {
+        x(0, j) = model.token_embedding_table(static_cast<size_t>(token_id), j);
+    }
+
+    try {
+        for (size_t i = 0; i < layers; ++i) {
+            transformer_block(x, pos, model.layers[i], model.caches[i], n_heads, n_kv_heads);
+        }
+
+        // Final RMSNorm and LM head. Tied checkpoints use embedding rows;
+        // untied checkpoints supply their own classifier in the same layout.
+        Tensor normalized(1, dim);
+        rmsnorm(x, model.final_norm_w, normalized);
+        const Tensor& classifier = classifier_is_tied(model)
+            ? model.token_embedding_table : model.classifier;
+        // Publish logits only after every score is valid; a finite but
+        // extreme checkpoint may still overflow float arithmetic.
+        std::vector<float> checked_logits;
+        checked_logits.reserve(vocab);
+        for (size_t i = 0; i < vocab; ++i) {
+            float score = 0.0f;
+            for (size_t j = 0; j < dim; ++j) {
+                score += normalized(0, j) * classifier(i, j);
+            }
+            if (!std::isfinite(score)) {
+                throw std::domain_error("Nonfinite classifier logit");
+            }
+            checked_logits.push_back(score);
+        }
+        logits.data.swap(checked_logits);
+    } catch (...) {
+        // Previous valid prefix (pos>0) was never touched. For pos==0 the
+        // old sequence may have been overwritten, so invalidate all layers.
+        for (auto& cache : model.caches) {
+            cache.valid_tokens = pos;
+        }
+        throw;
     }
 }

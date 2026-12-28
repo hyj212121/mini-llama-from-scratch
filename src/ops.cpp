@@ -1,223 +1,392 @@
 #include "ops.h"
-#include <cmath>
+
 #include <algorithm>
-#include <cassert>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::invalid_argument(message);
+    }
+}
+
+// Contiguous row update; no architecture-specific intrinsics or alignment
+// requirement. The compiler can vectorize this inner loop.
+void accumulate_row(float* dst, const float* src, std::size_t count, float a) {
+    for (std::size_t j = 0; j < count; ++j) {
+        dst[j] += a * src[j];
+    }
+}
+
+}  // namespace
 
 /**
- * @brief 经典矩阵乘法 C = A * B
- * 
- * 维度规则：[M, K] * [K, N] -> [M, N]
- * 外层循环遍历 A 的行，中层遍历 B 的列，内层累加点积
+ * C = A * B. Unlike i,j,k, traversing B and C in the inner j loop gives
+ * contiguous accesses in row-major storage. The reduction order for each
+ * C(i,j) remains increasing k. Tile sizes are a portable heuristic, not a
+ * claim about cache hit rates on a particular CPU.
  */
 void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
-    assert(a.cols == b.rows);
-    assert(c.cols == b.cols);
-    assert(c.rows == a.rows);
+    a.validate();
+    b.validate();
+    c.validate();
+    require(a.cols == b.rows && c.rows == a.rows && c.cols == b.cols,
+            "matmul: incompatible input/output shapes");
 
-    for (size_t i = 0; i < a.rows; i++) {
-        for (size_t j = 0; j < b.cols; j++) {
-            float sum = 0.0f;
-            for (size_t k = 0; k < a.cols; k++) {
-                sum += a(i, k) * b(k, j);
-            }
-            c(i, j) = sum;
+    if (c.data.empty()) {
+        return;
+    }
+    if (&c == &a || &c == &b) {
+        Tensor result(c.rows, c.cols);
+        matmul(a, b, result);
+        c.data.swap(result.data);
+        return;
+    }
+
+    std::fill(c.data.begin(), c.data.end(), 0.0f);
+    const std::size_t m = a.rows;
+    const std::size_t n = b.cols;
+    const std::size_t inner = a.cols;
+    if (inner == 0) {
+        return;
+    }
+
+    // Token-by-token decoding typically has M=1. Stream each entire B row,
+    // avoiding the extra tile loops for this important special case.
+    if (m == 1) {
+        for (std::size_t k = 0; k < inner; ++k) {
+            accumulate_row(c.data.data(), b.data.data() + k * n,
+                           n, a.data[k]);
         }
+        return;
+    }
+
+    constexpr std::size_t block_m = 16;
+    constexpr std::size_t block_k = 32;
+    constexpr std::size_t block_n = 128;
+
+    for (std::size_t i0 = 0; i0 < m;) {
+        const std::size_t i_end = i0 + std::min(block_m, m - i0);
+        for (std::size_t k0 = 0; k0 < inner;) {
+            const std::size_t k_end = k0 + std::min(block_k, inner - k0);
+            for (std::size_t j0 = 0; j0 < n;) {
+                const std::size_t j_end = j0 + std::min(block_n, n - j0);
+                for (std::size_t i = i0; i < i_end; ++i) {
+                    const float* a_row = a.data.data() + i * inner;
+                    float* c_tile = c.data.data() + i * n + j0;
+                    for (std::size_t k = k0; k < k_end; ++k) {
+                        const float* b_tile = b.data.data() + k * n + j0;
+                        accumulate_row(c_tile, b_tile, j_end - j0, a_row[k]);
+                    }
+                }
+                j0 = j_end;
+            }
+            k0 = k_end;
+        }
+        i0 = i_end;
     }
 }
 
-/**
- * @brief 高性能分块矩阵转置 (Cache-Blocked / Tiled Transpose)
- * 
- * 物理优化原理：
- * - 针对现代 CPU (如 Intel Core Ultra 5 Lion Cove 核心的 48KB L1 缓存) 进行深度架构适配
- * - 采用 16x16 黄金瓦片 (Tile) 尺寸，将局部数据量严格控制在 1KB 以内
- * - 消除跨行大跳跃引发的 Cache Thrashing（缓存颠簸），让内层倒腾的 240 次写入全部 100% 命中 L1 高速缓存
- * - 借助 std::min 设定边界保护网，无论矩阵维度是否为 16 的整数倍，均绝对杜绝内存越界
- */
+/** A 16x16 tiled transpose with clipped boundaries for irregular sizes. */
 void transpose(const Tensor& k, Tensor& k_T) {
-    assert(k.rows == k_T.cols);
-    assert(k.cols == k_T.rows);
+    k.validate();
+    k_T.validate();
+    require(k.rows == k_T.cols && k.cols == k_T.rows,
+            "transpose: incompatible input/output shapes");
+    if (k.data.empty()) {
+        return;
+    }
+    if (&k == &k_T) {
+        Tensor result(k_T.rows, k_T.cols);
+        transpose(k, result);
+        k_T.data.swap(result.data);
+        return;
+    }
 
-    constexpr size_t BLOCK_SIZE = 16; // 16x16 局部瓦片分块
-
-    for (size_t i = 0; i < k.rows; i += BLOCK_SIZE) {
-        for (size_t j = 0; j < k.cols; j += BLOCK_SIZE) {
-            size_t max_i = std::min(i + BLOCK_SIZE, k.rows);
-            size_t max_j = std::min(j + BLOCK_SIZE, k.cols);
-            for (size_t r = i; r < max_i; ++r) {
-                for (size_t c = j; c < max_j; ++c) {
-                    k_T(c, r) = k(r, c);
+    constexpr std::size_t block = 16;
+    for (std::size_t i = 0; i < k.rows;) {
+        const std::size_t i_end = i + std::min(block, k.rows - i);
+        for (std::size_t j = 0; j < k.cols;) {
+            const std::size_t j_end = j + std::min(block, k.cols - j);
+            for (std::size_t r = i; r < i_end; ++r) {
+                const float* row = k.data.data() + r * k.cols;
+                for (std::size_t c = j; c < j_end; ++c) {
+                    k_T.data[c * k_T.cols + r] = row[c];
                 }
             }
+            j = j_end;
         }
+        i = i_end;
     }
 }
 
-/**
- * @brief 数值稳定的按行 Softmax 归一化
- * 
- * 物理细节：
- * - 针对张量的每一行分别归一化（使得每一行概率之和为 1.0）
- * - 先找出该行最大值 max_val，每个元素减去 max_val 再计算 exp(f - max_val)，防止浮点数指数爆炸上溢出
- */
+/** Subtract each row maximum before exponentiation; accumulate the denominator in double. */
 void softmax(Tensor& x) {
-    for (size_t i = 0; i < x.rows; i++) {
-        // 1. 寻找当前行的最大值
-        float max_val = x(i, 0);
-        for (size_t j = 1; j < x.cols; j++) {
-            if (x(i, j) > max_val) max_val = x(i, j);
+    x.validate();
+    if (x.rows == 0) {
+        return;
+    }
+    require(x.cols != 0, "softmax: nonempty rows require at least one column");
+
+    for (std::size_t i = 0; i < x.rows; ++i) {
+        float* row = x.data.data() + i * x.cols;
+        float maximum = -std::numeric_limits<float>::infinity();
+        for (std::size_t j = 0; j < x.cols; ++j) {
+            if (std::isnan(row[j]) || row[j] == std::numeric_limits<float>::infinity()) {
+                throw std::domain_error("softmax: NaN or positive infinity");
+            }
+            maximum = std::max(maximum, row[j]);
+        }
+        if (!std::isfinite(maximum)) {
+            throw std::domain_error("softmax: no finite value in row");
         }
 
-        // 2. 指数映射并求该行的总和
-        float sum = 0.0f;
-        for (size_t j = 0; j < x.cols; j++) {
-            x(i, j) = std::exp(x(i, j) - max_val);
-            sum += x(i, j);
+        double sum = 0.0;
+        for (std::size_t j = 0; j < x.cols; ++j) {
+            const double exponent = std::exp(static_cast<double>(row[j]) - maximum);
+            row[j] = static_cast<float>(exponent);
+            sum += exponent;
         }
-
-        // 3. 归一化为百分比概率
-        for (size_t j = 0; j < x.cols; j++) {
-            x(i, j) /= sum;
+        const double inv_sum = 1.0 / sum;
+        for (std::size_t j = 0; j < x.cols; ++j) {
+            row[j] = static_cast<float>(static_cast<double>(row[j]) * inv_sum);
         }
     }
 }
 
-/**
- * @brief 缩放点积注意力 (Scaled Dot-Product Attention)
- * 
- * 流程：
- * 1. 打分矩阵 S = Q * K^T，尺寸为 [q.rows, k.rows]
- * 2. 缩放：S = S / sqrt(head_dim)
- * 3. 概率化：Softmax(S)
- * 4. 加权提取内容：Output = S * V，尺寸为 [q.rows, v.cols]
- */
 void attention(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& output) {
-    Tensor k_T(k.cols, k.rows);
-    Tensor scores(q.rows, k.rows); // 完美支持 1 行或多行提问
-    transpose(k, k_T);
-    matmul(q, k_T, scores);
+    // Historical single-query calls attend to the entire cached prefix.
+    // For chunked prefill callers should use the explicit-offset overload.
+    const std::size_t query_offset = q.rows == 1 && k.rows != 0 ? k.rows - 1 : 0;
+    attention(q, k, v, output, query_offset);
+}
 
-    // 缩放因子：除以 sqrt(head_dim)，防止点积数值过大导致 Softmax 梯度饱和
-    float scale = 1.0f / std::sqrt(static_cast<float>(q.cols));
-    for (float& score : scores.data) {
-        score *= scale;
+/**
+ * Causal scaled dot-product attention. Only one row of scores is retained;
+ * no [query length, key length] score tensor or separate K transpose.
+ * Double intermediates avoid premature overflow for finite float inputs.
+ */
+void attention(const Tensor& q, const Tensor& k, const Tensor& v,
+               Tensor& output, std::size_t query_offset) {
+    q.validate();
+    k.validate();
+    v.validate();
+    output.validate();
+    require(q.cols == k.cols && k.rows == v.rows &&
+                output.rows == q.rows && output.cols == v.cols,
+            "attention: incompatible input/output shapes");
+    require(query_offset <= k.rows && q.rows <= k.rows - query_offset,
+            "attention: query range exceeds key positions");
+    if (q.rows == 0) {
+        return;
+    }
+    require(q.cols != 0, "attention: nonempty queries require positive head width");
+    if (output.data.empty()) {
+        return;
+    }
+    if (&output == &q || &output == &k || &output == &v) {
+        Tensor result(output.rows, output.cols);
+        attention(q, k, v, result, query_offset);
+        output.data.swap(result.data);
+        return;
     }
 
-    // -------------------------------------------------------------
-    // 因果掩码 (Causal Mask)：
-    // 当提问有多个词 (q.rows > 1) 时（如 Prefill 预填充消化 Prompt 阶段），
-    // 必须防止前面的词偷看后面的词（防止剧透 / 时空穿越）。
-    // 将所有未来时间步 (j > i) 的打分强行覆盖为负无穷 (-1e9f)，
-    // 这样经过 Softmax 指数运算后，exp(-1e9) ≈ 0，未来词的注意力权重变为绝对的 0%！
-    // -------------------------------------------------------------
-    if (q.rows > 1) {
-        for (size_t i = 0; i < q.rows; i++) {
-            for (size_t j = 0; j < k.rows; j++) {
-                if (j > i) {
-                    scores(i, j) = -1e9f;
-                }
+    // Only this prefix can be attended to by any query in the chunk.
+    const std::size_t max_visible = query_offset + q.rows;
+    for (std::size_t p = 0; p < max_visible * v.cols; ++p) {
+        if (!std::isfinite(v.data[p])) {
+            throw std::domain_error("attention: nonfinite visible value");
+        }
+    }
+    std::vector<double> scores(max_visible);
+    std::vector<double> weighted(v.cols);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(q.cols));
+
+    for (std::size_t i = 0; i < q.rows; ++i) {
+        const std::size_t visible = query_offset + i + 1;
+        const float* q_row = q.data.data() + i * q.cols;
+        double maximum = -std::numeric_limits<double>::infinity();
+
+        for (std::size_t j = 0; j < visible; ++j) {
+            const float* k_row = k.data.data() + j * k.cols;
+            double dot = 0.0;
+            for (std::size_t h = 0; h < q.cols; ++h) {
+                dot += static_cast<double>(q_row[h]) * k_row[h];
+            }
+            const double score = dot * scale;
+            if (!std::isfinite(score)) {
+                throw std::domain_error("attention: nonfinite visible score");
+            }
+            scores[j] = score;
+            maximum = std::max(maximum, score);
+        }
+
+        double sum = 0.0;
+        std::fill(weighted.begin(), weighted.end(), 0.0);
+        for (std::size_t j = 0; j < visible; ++j) {
+            const double weight = std::exp(scores[j] - maximum);
+            sum += weight;
+            // A zero probability need not touch the value row.
+            if (weight == 0.0) {
+                continue;
+            }
+            const float* v_row = v.data.data() + j * v.cols;
+            for (std::size_t col = 0; col < v.cols; ++col) {
+                weighted[col] += weight * v_row[col];
             }
         }
+        const double inv_sum = 1.0 / sum;
+        float* out_row = output.data.data() + i * output.cols;
+        for (std::size_t col = 0; col < v.cols; ++col) {
+            out_row[col] = static_cast<float>(weighted[col] * inv_sum);
+        }
     }
-
-    softmax(scores);
-    matmul(scores, v, output);
 }
 
 /**
- * @brief 均方根层归一化 (RMSNorm)
- * 
- * 公式：y = (x / RMS(x)) * w，其中 RMS(x) = sqrt( mean(x^2) + eps )
- * 相比标准 LayerNorm，省略了减去均值均值化的步骤，计算更轻量，大模型首选
+ * RMSNorm: summing squares in double avoids premature overflow/underflow for
+ * large/small finite float values. Read the entire row before computing output,
+ * so using the input tensor as output is safe.
  */
 void rmsnorm(const Tensor& x, const Tensor& w, Tensor& output, float eps) {
-    assert(x.cols == w.cols);
-    assert(x.cols == output.cols);
-    assert(x.rows == output.rows);
-
-    for (size_t i = 0; i < x.rows; i++) {
-        // 计算当前行所有元素的平方和
-        float sum = 0.0f;
-        for (size_t j = 0; j < x.cols; j++) {
-            sum += x(i, j) * x(i, j);
+    x.validate();
+    w.validate();
+    output.validate();
+    require(w.rows == 1 && w.cols == x.cols &&
+                output.rows == x.rows && output.cols == x.cols,
+            "rmsnorm: incompatible input/weight/output shapes");
+    require(std::isfinite(eps) && eps >= 0.0f,
+            "rmsnorm: epsilon must be finite and nonnegative");
+    if (x.rows == 0) {
+        return;
+    }
+    require(x.cols != 0, "rmsnorm: nonempty rows require positive width");
+    for (float weight : w.data) {
+        if (!std::isfinite(weight)) {
+            throw std::domain_error("rmsnorm: nonfinite weight");
         }
-        // 计算均方根 RMS
-        float rms = std::sqrt(sum / static_cast<float>(x.cols) + eps);
-        // 归一化并乘上可学习的缩放权重 w
-        for (size_t j = 0; j < x.cols; j++) {
-            output(i, j) = (x(i, j) / rms) * w.data[j];
+    }
+
+    const double width = static_cast<double>(x.cols);
+    for (std::size_t i = 0; i < x.rows; ++i) {
+        const float* row = x.data.data() + i * x.cols;
+        float* dest = output.data.data() + i * output.cols;
+        double sum = 0.0;
+        for (std::size_t j = 0; j < x.cols; ++j) {
+            const double value = row[j];
+            sum += value * value;
+        }
+        const double rms = std::sqrt(sum / width + static_cast<double>(eps));
+        if (rms == 0.0 || !std::isfinite(rms)) {
+            throw std::domain_error("rmsnorm: zero or nonfinite denominator");
+        }
+        const double inv = 1.0 / rms;
+        for (std::size_t j = 0; j < x.cols; ++j) {
+            dest[j] = static_cast<float>(static_cast<double>(row[j]) * inv * w.data[j]);
         }
     }
 }
 
-/**
- * @brief SiLU 激活函数 (Sigmoid Linear Unit / Swish-1)
- * 
- * 公式：f(x) = x / (1 + exp(-x))
- */
+/** For negative inputs use exp(x), not exp(-x); very small negative results round to float only at the end. */
 void silu(Tensor& x) {
+    x.validate();
     for (float& f : x.data) {
-        f = f / (1.0f + std::exp(-f));
-    }
-}
-
-/**
- * @brief SwiGLU 门控前馈网络 (Feed-Forward Network)
- * 
- * 物理架构：
- * 1. 升维两条分支：x_gate = x * W_gate,  x_up = x * W_up
- * 2. 门控激活：对 x_gate 应用 SiLU
- * 3. 门控点乘：hidden = SiLU(x_gate) ⊙ x_up (元素逐个相乘)
- * 4. 降维投射：output = hidden * W_down 回到原始模型维度
- */
-void swiglu(const Tensor& x, const Tensor& w_gate, const Tensor& w_up, const Tensor& w_down, Tensor& output) {
-    Tensor x_up(x.rows, w_up.cols);
-    Tensor x_gate(x.rows, w_gate.cols);
-    Tensor hidden(x.rows, w_gate.cols);
-
-    matmul(x, w_up, x_up);
-    matmul(x, w_gate, x_gate);
-    silu(x_gate);
-
-    for (size_t i = 0; i < hidden.data.size(); i++) {
-        hidden.data[i] = x_up.data[i] * x_gate.data[i];
-    }
-    matmul(hidden, w_down, output);
-}
-
-/**
- * @brief 旋转位置编码 (RoPE - Rotary Position Embedding)
- * 
- * 物理原理：
- * - 将特征两两一组当作二维复平面坐标 (v0, v1)
- * - 按照时间步位置 curr_pos = pos + i 和对应频率进行旋转：
- *   v0' = v0 * cos(theta) - v1 * sin(theta)
- *   v1' = v0 * sin(theta) + v1 * cos(theta)
- */
-void rope(Tensor& x, size_t pos, float theta_base) {
-    assert(x.cols % 2 == 0); // 特征维度必须为偶数（两两配对）
-
-    for (size_t i = 0; i < x.rows; i++) {
-        size_t curr_pos = pos + i; // 每一行都有属于自己唯一的时间戳坐标！
-        for (size_t j = 0; j < x.cols; j += 2) {
-            float freq = 1.0f / std::pow(theta_base, float(j) / float(x.cols));
-            float theta = float(curr_pos) * freq;
-            float v0 = x(i, j);
-            float v1 = x(i, j + 1);
-            x(i, j)     = v0 * std::cos(theta) - v1 * std::sin(theta);
-            x(i, j + 1) = v0 * std::sin(theta) + v1 * std::cos(theta);
+        if (f >= 0.0f) {
+            f = f / (1.0f + std::exp(-f));
+        } else if (f == -std::numeric_limits<float>::infinity()) {
+            f = -0.0f;
+        } else if (f < -80.0f) {
+            const double value = f;
+            const double e = std::exp(value);
+            f = static_cast<float>(value * e / (1.0 + e));
+        } else {
+            const float e = std::exp(f);
+            f = f * e / (1.0f + e);
         }
     }
 }
 
-/**
- * @brief 原地向量相加 (残差连接专用)
- */
-void add(Tensor& a, const Tensor& b) {
-    assert(a.rows == b.rows);
-    assert(a.cols == b.cols);
+void swiglu(const Tensor& x, const Tensor& w_gate, const Tensor& w_up,
+            const Tensor& w_down, Tensor& output) {
+    x.validate();
+    w_gate.validate();
+    w_up.validate();
+    w_down.validate();
+    output.validate();
+    require(w_gate.rows == x.cols && w_up.rows == x.cols &&
+                w_gate.cols == w_up.cols && w_down.rows == w_gate.cols &&
+                output.rows == x.rows && output.cols == w_down.cols,
+            "swiglu: incompatible input/weight/output shapes");
+    if (output.data.empty()) {
+        return;
+    }
 
-    for (size_t i = 0; i < a.data.size(); i++) {
+    Tensor gate(x.rows, w_gate.cols);
+    Tensor up(x.rows, w_up.cols);
+    matmul(x, w_gate, gate);
+    matmul(x, w_up, up);
+    silu(gate);
+
+    // Reuse gate as hidden; no third intermediate tensor is necessary.
+    for (std::size_t i = 0; i < gate.data.size(); ++i) {
+        gate.data[i] *= up.data[i];
+    }
+    matmul(gate, w_down, output);
+}
+
+/** RoPE: compute each frequency once per call, pairing adjacent elements. */
+void rope(Tensor& x, std::size_t pos, float theta_base) {
+    x.validate();
+    require(x.cols % 2 == 0, "rope: feature width must be even");
+    require(std::isfinite(theta_base) && theta_base > 0.0f,
+            "rope: theta_base must be finite and positive");
+    if (x.rows != 0 && x.rows - 1 > std::numeric_limits<std::size_t>::max() - pos) {
+        throw std::overflow_error("rope: position range overflow");
+    }
+    if (x.data.empty()) {
+        return;
+    }
+
+    const double base = theta_base;
+    const double width = static_cast<double>(x.cols);
+    const auto frequency = [&](std::size_t column) {
+        return std::pow(base, -static_cast<double>(column) / width);
+    };
+
+    // Avoid allocating this table on the single-token decoding path.
+    std::vector<double> frequencies;
+    if (x.rows > 1) {
+        frequencies.resize(x.cols / 2);
+        for (std::size_t j = 0; j < x.cols; j += 2) {
+            frequencies[j / 2] = frequency(j);
+        }
+    }
+    for (std::size_t i = 0; i < x.rows; ++i) {
+        float* row = x.data.data() + i * x.cols;
+        const double position = static_cast<double>(pos + i);
+        for (std::size_t j = 0; j < x.cols; j += 2) {
+            const double freq = frequencies.empty() ? frequency(j) : frequencies[j / 2];
+            const double angle = position * freq;
+            const double sine = std::sin(angle);
+            const double cosine = std::cos(angle);
+            const double v0 = row[j];
+            const double v1 = row[j + 1];
+            row[j] = static_cast<float>(v0 * cosine - v1 * sine);
+            row[j + 1] = static_cast<float>(v0 * sine + v1 * cosine);
+        }
+    }
+}
+
+void add(Tensor& a, const Tensor& b) {
+    a.validate();
+    b.validate();
+    require(a.rows == b.rows && a.cols == b.cols,
+            "add: incompatible shapes");
+    for (std::size_t i = 0; i < a.data.size(); ++i) {
         a.data[i] += b.data[i];
     }
 }

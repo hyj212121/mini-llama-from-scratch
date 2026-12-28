@@ -1,99 +1,255 @@
 #include "tokenizer.h"
-#include <fstream>
-#include <iostream>
+#include "binary_io.h"
 
-bool Tokenizer::load(const std::string& tokenizer_path, int vocab_size_) {
-    vocab_size = vocab_size_;
-    std::ifstream file(tokenizer_path, std::ios::binary);
-    if (!file.is_open()) {
-        std::cerr << "[错误] 无法打开词表文件: " << tokenizer_path << std::endl;
+#include <bit>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <queue>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+namespace {
+
+using mini_llama_detail::BinaryReader;
+using mini_llama_detail::finite_bits;
+
+constexpr std::size_t max_vocabulary = 262144;
+constexpr std::size_t max_file_bytes = 64 * 1024 * 1024;
+constexpr std::size_t max_piece_bytes = 1024 * 1024;
+constexpr std::size_t max_text_bytes = 1024 * 1024;
+constexpr std::size_t no_index = std::numeric_limits<std::size_t>::max();
+static_assert(std::is_nothrow_move_assignable_v<Tokenizer>,
+              "transactional tokenizer load requires nonthrowing move assignment");
+
+int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+// A byte fallback token is exactly <0xHH>, not an arbitrary string
+// that happens to begin with that marker.
+int byte_piece(std::string_view piece) {
+    if (piece.size() != 6 || piece.substr(0, 3) != "<0x" || piece[5] != '>')
+        return -1;
+    const int hi = hex_digit(piece[3]), lo = hex_digit(piece[4]);
+    return (hi < 0 || lo < 0) ? -1 : hi * 16 + lo;
+}
+
+bool continuation(unsigned char c) { return (c & 0xc0U) == 0x80U; }
+
+// Recognize a single legal UTF-8 scalar, or consume one byte for a malformed
+// sequence. This also preserves arbitrary binary input through byte fallback.
+std::size_t utf8_length(std::string_view text, std::size_t i) {
+    const auto c = static_cast<unsigned char>(text[i]);
+    std::size_t n = 1;
+    if (c >= 0xc2 && c <= 0xdf) n = 2;
+    else if (c >= 0xe0 && c <= 0xef) n = 3;
+    else if (c >= 0xf0 && c <= 0xf4) n = 4;
+    if (n == 1 || n > text.size() - i) return 1;
+    const auto second = static_cast<unsigned char>(text[i + 1]);
+    if (!continuation(second) ||
+        (c == 0xe0 && second < 0xa0) || (c == 0xed && second >= 0xa0) ||
+        (c == 0xf0 && second < 0x90) || (c == 0xf4 && second >= 0x90))
+        return 1;
+    for (std::size_t j = 2; j < n; ++j) {
+        if (!continuation(static_cast<unsigned char>(text[i + j]))) return 1;
+    }
+    return n;
+}
+
+struct Node {
+    int id;
+    std::size_t prev, next;
+    std::size_t version = 0;
+    bool alive = true;
+};
+
+struct Merge {
+    float score;
+    int token;
+    std::size_t left, right, left_version, right_version;
+};
+
+struct MergePriority {
+    bool operator()(const Merge& a, const Merge& b) const {
+        // Left indices preserve the ordering of live nodes. Equal-score
+        // merges therefore select the leftmost pair, independent of hash order.
+        if (a.score != b.score) return a.score < b.score;
+        return a.left > b.left;
+    }
+};
+
+} // namespace
+
+bool Tokenizer::load(const std::string& tokenizer_path, int count) {
+    try {
+        if (count < 3 || static_cast<std::size_t>(count) > max_vocabulary)
+            throw std::runtime_error("tokenizer vocabulary size outside supported range");
+        BinaryReader file(tokenizer_path);
+        if (file.size() > max_file_bytes ||
+            file.size() < 4 + static_cast<std::uint64_t>(count) * 9)
+            throw std::runtime_error("tokenizer file size outside supported range or too short");
+
+        const auto max_length = file.u32();
+        if (max_length == 0 || max_length > max_piece_bytes)
+            throw std::runtime_error("invalid maximum token byte length");
+        Tokenizer result;
+        result.vocab_size = count;
+        result.max_token_length = static_cast<int>(max_length);
+        result.vocab.reserve(count);
+        result.vocab_scores.reserve(count);
+        result.token_to_id.reserve(count);
+
+        for (int id = 0; id < count; ++id) {
+            const float score = file.fp32();
+            const auto length = file.u32();
+            if (length == 0 || length > max_length || length > file.remaining())
+                throw std::runtime_error("invalid or truncated token piece length");
+            std::string piece(length, '\0');
+            file.read(piece.data(), length);
+            if (!result.token_to_id.emplace(piece, id).second)
+                throw std::runtime_error("duplicate tokenizer piece");
+            const int byte = byte_piece(piece);
+            if (byte >= 0) {
+                if (id < 3 || result.byte_token_ids_[byte] != -1)
+                    throw std::runtime_error("invalid or duplicate byte fallback token");
+                result.byte_token_ids_[byte] = id;
+            }
+            result.vocab.push_back(std::move(piece));
+            result.vocab_scores.push_back(score);
+        }
+        file.finish();
+        *this = std::move(result);
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "[tokenizer] " << error.what() << '\n';
         return false;
     }
-
-    // 1. 读取最前方的 4 字节：最长 Token 字符长度
-    file.read(reinterpret_cast<char*>(&max_token_length), sizeof(int));
-
-    vocab.resize(vocab_size);
-    vocab_scores.resize(vocab_size);
-    token_to_id.clear();
-
-    // 2. 依次读取 32,000 个词元的 (打分, 长度, 字符串)
-    for (int i = 0; i < vocab_size; i++) {
-        float score = 0.0f;
-        int len = 0;
-        file.read(reinterpret_cast<char*>(&score), sizeof(float));
-        file.read(reinterpret_cast<char*>(&len), sizeof(int));
-
-        std::string piece(len, '\0');
-        file.read(piece.data(), len);
-
-        vocab[i] = piece;
-        vocab_scores[i] = score;
-        token_to_id[piece] = i; // 构建 O(1) 快速反向哈希表
-    }
-
-    std::cout << "[成功] Tokenizer 词典加载完毕，共装载 " << vocab_size << " 个词元！" << std::endl;
-    return true;
 }
 
 std::string Tokenizer::decode(int token_id) const {
-    if (token_id < 0 || token_id >= vocab_size) {
-        return "";
-    }
-    // 特殊字符如 <s> 和 </s> 不需要原样打在屏幕上
-    if (token_id == 1 || token_id == 2) {
-        return "";
-    }
-    return vocab[token_id];
+    return decode(token_id, -1);
+}
+
+std::string Tokenizer::decode(int token_id, int previous_token_id) const {
+    if (token_id < 0 || token_id >= vocab_size ||
+        static_cast<std::size_t>(token_id) >= vocab.size() || token_id == 1 || token_id == 2)
+        return {};
+    const auto& piece = vocab[token_id];
+    const int byte = token_id >= 3 ? byte_piece(piece) : -1;
+    if (byte >= 0) return std::string(1, static_cast<char>(byte));
+    if (previous_token_id == 1 && !piece.empty() && piece.front() == ' ')
+        return piece.substr(1);
+    return piece;
 }
 
 std::vector<int> Tokenizer::encode(const std::string& text) const {
-    std::vector<int> tokens;
-    if (text.empty()) {
-        return tokens;
-    }
+    return encode(text, false);
+}
 
-    // 1. 初始阶段：将输入的每个字符先映射为单字 Token
-    for (char c : text) {
-        std::string s(1, c);
-        auto it = token_to_id.find(s);
-        if (it != token_to_id.end()) {
-            tokens.push_back(it->second);
+std::vector<int> Tokenizer::encode(const std::string& text, bool add_dummy_prefix) const {
+    if (text.empty()) return {};
+    if (text.size() > max_text_bytes)
+        throw std::runtime_error("tokenizer input exceeds 1 MiB");
+    if (vocab_size < 3 || vocab.size() != static_cast<std::size_t>(vocab_size) ||
+        vocab_scores.size() != vocab.size() || max_token_length <= 0)
+        throw std::runtime_error("tokenizer must be successfully loaded before encoding");
+
+    // The public vocabulary fields are retained for source compatibility;
+    // validate an observed lookup rather than using an unchecked mutable ID.
+    const auto lookup = [this](const std::string& piece) -> int {
+        const auto it = token_to_id.find(piece);
+        if (it == token_to_id.end()) return -1;
+        const int id = it->second;
+        if (id < 0 || static_cast<std::size_t>(id) >= vocab.size() || vocab[id] != piece)
+            throw std::runtime_error("inconsistent tokenizer lookup table");
+        // Special tokens and byte markers must never be synthesized by
+        // ordinary textual BPE merges.
+        if (id < 3 || byte_piece(piece) >= 0) return -1;
+        return id;
+    };
+
+    std::vector<int> initial;
+    initial.reserve(text.size() + (add_dummy_prefix ? 1 : 0));
+    if (add_dummy_prefix) {
+        const int id = lookup(" ");
+        if (id < 0) throw std::runtime_error("dummy prefix requested but tokenizer has no space piece");
+        initial.push_back(id);
+    }
+    for (std::size_t i = 0; i < text.size();) {
+        const auto n = utf8_length(text, i);
+        const int id = lookup(text.substr(i, n));
+        if (id >= 0) {
+            initial.push_back(id);
         } else {
-            // 兜底方案：映射为 LLaMA 单字节 Token (<0xXX>)
-            unsigned char uc = static_cast<unsigned char>(c);
-            tokens.push_back(static_cast<int>(uc) + 3);
-        }
-    }
-
-    // 2. BPE 贪心合并阶段：反复寻找当前相邻两两配对中合并得分最高的 pair
-    while (tokens.size() >= 2) {
-        float best_score = -1e10f;
-        int best_idx = -1;
-        int best_token = -1;
-
-        for (size_t i = 0; i < tokens.size() - 1; i++) {
-            std::string pair_str = vocab[tokens[i]] + vocab[tokens[i + 1]];
-            auto it = token_to_id.find(pair_str);
-            if (it != token_to_id.end()) {
-                int tid = it->second;
-                if (vocab_scores[tid] > best_score) {
-                    best_score = vocab_scores[tid];
-                    best_idx = static_cast<int>(i);
-                    best_token = tid;
-                }
+            for (std::size_t j = 0; j < n; ++j) {
+                const auto byte = static_cast<unsigned char>(text[i + j]);
+                const int fallback = byte_token_ids_[byte];
+                if (fallback < 3 || fallback >= vocab_size ||
+                    byte_piece(vocab[fallback]) != byte)
+                    throw std::runtime_error("input byte is missing a valid tokenizer fallback piece");
+                initial.push_back(fallback);
             }
         }
+        i += n;
+    }
+    if (initial.size() < 2) return initial;
 
-        // 如果找不到任何可以在词表中合并的相邻对，合并结束！
-        if (best_idx == -1) {
-            break;
-        }
+    // Use stable indices and a heap of adjacent merge candidates instead of
+    // rescanning the entire token list after every merge. Candidate versions
+    // invalidate stale heap entries whenever either endpoint changes.
+    std::vector<Node> nodes;
+    nodes.reserve(initial.size());
+    for (std::size_t i = 0; i < initial.size(); ++i) {
+        nodes.push_back(Node{initial[i], i == 0 ? no_index : i - 1,
+                             i + 1 == initial.size() ? no_index : i + 1});
+    }
+    std::priority_queue<Merge, std::vector<Merge>, MergePriority> pending;
+    const auto add_pair = [&](std::size_t left) {
+        if (left == no_index || !nodes[left].alive) return;
+        const auto right = nodes[left].next;
+        if (right == no_index) return;
+        const auto& a = vocab[nodes[left].id];
+        const auto& b = vocab[nodes[right].id];
+        // Raw byte pieces are atomic: treating their display markers as
+        // literal text during merging would break exact byte round-trips.
+        if (byte_piece(a) >= 0 || byte_piece(b) >= 0) return;
+        const auto limit = static_cast<std::size_t>(max_token_length);
+        if (a.size() > limit || b.size() > limit - a.size()) return;
+        const int id = lookup(a + b);
+        if (id < 0) return;
+        const float score = vocab_scores[id];
+        if (!finite_bits(std::bit_cast<std::uint32_t>(score)))
+            throw std::runtime_error("nonfinite tokenizer merge score");
+        pending.push(Merge{score, id, left, right, nodes[left].version, nodes[right].version});
+    };
+    for (std::size_t i = 0; i + 1 < nodes.size(); ++i) add_pair(i);
 
-        // 贪心合并得分最高的这一对
-        tokens[best_idx] = best_token;
-        tokens.erase(tokens.begin() + best_idx + 1);
+    while (!pending.empty()) {
+        const auto best = pending.top();
+        pending.pop();
+        auto& left = nodes[best.left];
+        auto& right = nodes[best.right];
+        if (!left.alive || !right.alive || left.next != best.right ||
+            left.version != best.left_version || right.version != best.right_version)
+            continue;
+        left.id = best.token;
+        ++left.version;
+        left.next = right.next;
+        right.alive = false;
+        if (left.next != no_index) nodes[left.next].prev = best.left;
+        add_pair(left.prev);
+        add_pair(best.left);
     }
 
-    return tokens;
+    std::vector<int> result;
+    result.reserve(initial.size());
+    for (std::size_t i = 0; i != no_index; i = nodes[i].next)
+        result.push_back(nodes[i].id);
+    return result;
 }
